@@ -105,3 +105,78 @@ without running a user app. A test without timely reaping of child processes mad
 stop report a failure and preserve the claim. With normal reaping, stop succeeded.
 Surface uncertain outcomes and reconcile them before retrying. Live SSH, desktop
 refresh, cross-client stop and PTY behavior still need an integration test.
+
+## Phone process controls and verification status
+
+**No desktop version is enabled for remote process control.** Discovery and
+temporary forwarding remain available. In a fresh isolated Linux account,
+the 0.162.0-9 desktop CLI reported a running Sync connection with no ports.
+An independent OpenSSH exec confirmed the account home was its working
+directory. The catalogue, per-port script and helper were all absent. The
+read-only phone probe returned `unsupported`. This verifies the missing-helper
+case only. No app was provisioned in that account. The desktop-to-phone
+launch, observation, detach, reattach, stop and desktop relaunch sequence
+remains unverified. Treat all other versions as unsupported too.
+
+The implementation under test uses the following restrictions.
+
+* Only an independently verified release can enter `verifiedSyncHelpers`.
+  The packaged 0.162.0-9 helper has SHA-256
+  `513f4d24beac0d3004db24c1d6fd5aacfa70bc190e27cd5c41dc62ee8d3d778f`.
+  Its presence alone cannot qualify a release. The candidate probe requires
+  Linux, Python 3 in isolated mode, Bash, a readable procfs, advisory locks
+  and private account-owned files. Missing tools or evidence fail closed.
+  The host must also support Python’s `os.memfd_create` and Linux file seals.
+  The probe holds the verified helper and script bytes in sealed anonymous
+  files. The wrapper inherits those descriptors and opens them through
+  `/proc/self/fd`. A concurrent desktop replacement cannot substitute new
+  bytes. The probe verifies the wrapper’s descriptors, seals and digests
+  again when checking a phone claim. Confirm descriptor inheritance and
+  script compatibility during qualification, since the script sees a
+  descriptor path in `$0` and `BASH_SOURCE`.
+* The reader retains a digest of nonblank script content for comparison to
+  the deployed bytes. A second digest binds an operation to the exact
+  catalogue read just before it. The SSH operation uses the authenticated
+  account home and a fresh exec channel. No PTY, installer, script upload,
+  saved forward or agent forwarding is involved.
+* A running wrapper must match the group leader, account, command arguments,
+  launch ID, record inode and lock on descriptor 9. The listener and the
+  tunnel are checked separately. Only this SSH session’s own launch can be
+  stopped. The confirmation binds the launch ID, group, birth time and inode.
+  The helper and a subsequent inspection must both confirm shutdown before
+  the phone releases the corresponding tunnel.
+* Check again probes one app even if the discovery budget expired early.
+  A pre-launch refusal restores the prior attempt. A lost reply preserves
+  the new UUID. A readiness timeout leaves a verified claim available for
+  a fresh stop check. After an acknowledged stop, refresh or Check again
+  can finish verification and release the tunnel without resending Stop.
+  An unlocked stale record,
+  missing acknowledgement or empty observation cannot report success.
+  Completion requires a matching UUID and a valid exit code. The helper’s
+  diagnostic tail stays on the host. Closing a tunnel or leaving the terminal
+  never sends a stop request.
+
+### Qualification on a disposable account
+
+Use an authorized disposable installation with apps created in desktop Sync.
+Record the desktop version and deployed helper and script digests. Verify
+the account home, path layout, file ownership, lock, wrapper arguments,
+process group and listener via separate SSH execs. Use benign jobs with
+known exits and a disposable HTTP service. Do not collect logs or raw
+observation output.
+
+1. Launch a stopped web app from the phone. Confirm one launch ID and one
+   browser handoff through the loopback tunnel. Check desktop visibility.
+2. Close the phone tunnel, verify the same host process persists and open
+   it again. Cancel Stop once. Then confirm Stop and verify the group,
+   claim, listener and only that phone tunnel are gone. Relaunch on desktop.
+3. Check duplicate launches from both clients, unrelated listeners, a stale
+   record, a desktop edit, a lost reply and a reconnect during startup.
+   Confirm that a desktop-owned launch cannot be stopped from the phone.
+4. Check a service that starts after 30 seconds, successful and failed short
+   jobs with no listener, a wrong UUID, a refused stop and a missing or
+   changed helper. Verify no background browser opens on leaving the session.
+
+The local tests exercise these state transitions with controlled responses.
+The Compose screenshots use simulated process evidence. Neither is evidence
+of a working desktop deployment.

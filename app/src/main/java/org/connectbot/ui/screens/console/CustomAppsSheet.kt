@@ -81,7 +81,10 @@ import org.connectbot.R
 import org.connectbot.data.SyncCustomApp
 import org.connectbot.service.CustomAppsSession
 import org.connectbot.service.CustomAppsSession.Outcome
+import org.connectbot.service.CustomAppsSession.Request
 import org.connectbot.transport.APP_LOOPBACK
+import org.connectbot.transport.AppProcess
+import org.connectbot.transport.Claim
 import org.connectbot.transport.CustomAppsResult
 import org.connectbot.transport.CustomAppsResult.Problem
 import org.connectbot.transport.browser
@@ -100,6 +103,10 @@ internal fun CustomAppsSheet(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val connections by session.connections.collectAsState()
     val pending by session.pending.collectAsState()
+    val operation by session.request.collectAsState()
+    val processes by session.processes.collectAsState()
+    val change by session.change.collectAsState()
+    var stopping by remember { mutableStateOf<Pair<SyncCustomApp, Claim>?>(null) }
     DisposableEffect(session, lifecycle) {
         val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) session.cancel() }
         lifecycle.addObserver(observer)
@@ -129,10 +136,11 @@ internal fun CustomAppsSheet(
         onDismiss()
     }
 
-    fun connect(entry: SyncCustomApp, confirmed: Boolean = false, alternate: Boolean = false) {
+    fun connect(entry: SyncCustomApp, confirmed: Boolean = false, alternate: Boolean = false, request: Request = Request.Connect) {
+        if (lifecycle.currentState != Lifecycle.State.RESUMED || !isCurrent()) return
         prompt = null
         problem = null
-        if (!confirmed && entry.port !in catalogue?.managed.orEmpty()) {
+        if (request == Request.Connect && !confirmed && entry.port !in catalogue?.managed.orEmpty()) {
             prompt = ConnectionPrompt(entry, false, false)
             return
         }
@@ -140,14 +148,25 @@ internal fun CustomAppsSheet(
             entry,
             confirmed,
             alternate,
+            request = request,
             isCurrent = { lifecycle.currentState == Lifecycle.State.RESUMED && isCurrent() },
         ) { outcome ->
             when (outcome) {
                 Outcome.REVIEW -> prompt = ConnectionPrompt(entry, false, false)
 
-                Outcome.UNAVAILABLE -> prompt = ConnectionPrompt(entry, true, confirmed)
+                Outcome.UNAVAILABLE -> prompt = ConnectionPrompt(entry, true, confirmed, if (request == Request.Start) Request.Check else request)
 
-                Outcome.FAILED -> problem = ConnectionProblem(R.string.custom_apps_failed_endpoint, entry)
+                Outcome.UPDATED -> Unit
+
+                Outcome.START_REFUSED -> problem = ConnectionProblem(R.string.custom_apps_start_refused)
+
+                Outcome.STOP_FAILED -> problem = ConnectionProblem(R.string.custom_apps_stop_failed)
+
+                Outcome.FAILED -> problem = when (request) {
+                    is Request.Stop -> ConnectionProblem(R.string.custom_apps_stop_failed)
+                    Request.Connect -> ConnectionProblem(R.string.custom_apps_failed_endpoint, entry)
+                    else -> ConnectionProblem(R.string.custom_apps_slow)
+                }
 
                 Outcome.INVALID_PATH -> problem = ConnectionProblem(R.string.custom_apps_invalid)
 
@@ -167,6 +186,14 @@ internal fun CustomAppsSheet(
             }
         }
     }
+    fun act(entry: SyncCustomApp) {
+        val state = processes[entry]
+        when {
+            state == AppProcess.Stopped || state is AppProcess.Exited -> connect(entry, request = Request.Start)
+            state == AppProcess.Uncertain || (state is AppProcess.Running && (entry.browser || !state.listening)) -> connect(entry, request = Request.Check)
+            else -> connect(entry)
+        }
+    }
     ModalBottomSheet(
         onDismissRequest = ::dismiss,
         sheetState = rememberBottomSheetState(
@@ -177,9 +204,21 @@ internal fun CustomAppsSheet(
         BackHandler(enabled = app != null || pending != null) {
             if (pending != null) session.cancel() else select(null)
         }
+        change?.let { changed ->
+            DefinitionChanged(changed) {
+                select(null)
+                session.acknowledgeChange()
+            }
+        }
+        stopping?.let { (entry, claim) ->
+            ConfirmStop(entry, session.destination, { stopping = null }) {
+                stopping = null
+                connect(entry, request = Request.Stop(claim))
+            }
+        }
         prompt?.let { request ->
             ConfirmConnection(request, session.destination, { prompt = null }) {
-                connect(request.app, confirmed = !request.alternate || request.confirmed, alternate = request.alternate)
+                connect(request.app, confirmed = !request.alternate || request.confirmed, alternate = request.alternate, request = request.operation)
             }
         }
         Row(
@@ -214,8 +253,17 @@ internal fun CustomAppsSheet(
         if (pending != null) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
             Row(Modifier.padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.custom_apps_checking), Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite })
-                TextButton(onClick = session::cancel) { Text(stringResource(R.string.button_cancel)) }
+                val message = when (operation) {
+                    Request.Start -> R.string.custom_apps_starting
+                    is Request.Stop -> R.string.custom_apps_stopping
+                    else -> R.string.custom_apps_checking
+                }
+                Text(stringResource(message), Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite })
+                if (operation == Request.Connect) {
+                    TextButton(onClick = session::cancel) { Text(stringResource(R.string.button_cancel)) }
+                } else {
+                    TextButton(onClick = ::dismiss) { Text(stringResource(R.string.custom_apps_terminal)) }
+                }
             }
         }
         problem?.let { failure ->
@@ -242,7 +290,10 @@ internal fun CustomAppsSheet(
             }
             if (app != null) {
                 item {
-                    AppDetails(session, app, connections[app]?.port, app.port in catalogue?.managed.orEmpty(), pending == null, { connect(app) }) {
+                    AppDetails(
+                        session, app, connections[app]?.port, app.port in catalogue?.managed.orEmpty(), pending == null,
+                        processes[app], { act(app) }, { connect(app) }, { stopping = app to it },
+                    ) {
                         session.detach(app)
                         select(null)
                     }
@@ -274,10 +325,10 @@ internal fun CustomAppsSheet(
                     is Problem -> item { CatalogueMessage(current, session::refresh) }
 
                     is CustomAppsResult.Visible -> itemsIndexed(current.apps) { index, entry ->
-                        AppRow(entry, entry.port in current.managed, entry in connections, pending == null, {
+                        AppRow(entry, entry.port in current.managed, entry in connections, pending == null, processes[entry], {
                             select(index)
                         }) {
-                            if (entry in connections && !entry.browser) select(index) else connect(entry)
+                            if (entry in connections && !entry.browser) select(index) else act(entry)
                         }
                     }
                 }
@@ -339,7 +390,52 @@ private fun displayField(value: String): String {
 
 private data class ConnectionProblem(val message: Int, val retry: SyncCustomApp? = null)
 
-private data class ConnectionPrompt(val app: SyncCustomApp, val alternate: Boolean, val confirmed: Boolean)
+private data class ConnectionPrompt(val app: SyncCustomApp, val alternate: Boolean, val confirmed: Boolean, val operation: Request = Request.Connect)
+
+@Composable
+private fun ConfirmStop(app: SyncCustomApp, destination: String, cancel: () -> Unit, confirm: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = cancel,
+        title = { Text(stringResource(R.string.custom_apps_stop_title, displayField(app.name))) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(destination, style = MaterialTheme.typography.titleMedium)
+                Text(stringResource(R.string.custom_apps_port, app.port.toString()))
+                Text(stringResource(R.string.custom_apps_impact))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = confirm) { Text(stringResource(R.string.custom_apps_stop), color = MaterialTheme.colorScheme.error) }
+        },
+        dismissButton = { Button(onClick = cancel) { Text(stringResource(R.string.button_cancel)) } },
+    )
+}
+
+@Composable
+private fun DefinitionChanged(change: CustomAppsSession.Change, dismiss: () -> Unit) {
+    val before = change.before
+    val after = change.after
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text(stringResource(R.string.custom_apps_changed)) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(displayField(before.name))
+                if (after == null) {
+                    Text(stringResource(R.string.custom_apps_hidden_entry))
+                } else {
+                    if (before.name != after.name) Text(displayField(after.name))
+                    if (before.port != after.port) Text(stringResource(R.string.custom_apps_port_change, before.port.toString(), after.port.toString()))
+                    if (before.path != after.path) Detail(stringResource(R.string.custom_apps_path), displayField(after.path))
+                    if (before.scriptDigest != after.scriptDigest) Text(stringResource(R.string.custom_apps_script_change))
+                    if (before.interactive != after.interactive || before.autoOpen != after.autoOpen) Text(stringResource(R.string.custom_apps_mode_change))
+                    Text(stringResource(R.string.custom_apps_recheck))
+                }
+            }
+        },
+        confirmButton = { Button(onClick = dismiss) { Text(stringResource(R.string.custom_apps_review)) } },
+    )
+}
 
 @Composable
 private fun ConfirmConnection(request: ConnectionPrompt, destination: String, cancel: () -> Unit, confirm: () -> Unit) {
@@ -373,15 +469,26 @@ private fun ConfirmConnection(request: ConnectionPrompt, destination: String, ca
     )
 }
 
-private fun actionLabel(app: SyncCustomApp, managed: Boolean, connected: Boolean) = when {
+private fun processLabel(state: AppProcess?) = when (state) {
+    AppProcess.Stopped -> R.string.custom_apps_stopped
+    is AppProcess.Running -> if (state.listening) R.string.custom_apps_listening else R.string.custom_apps_running
+    is AppProcess.Exited -> if (state.code == 0) R.string.custom_apps_complete else R.string.custom_apps_exit_error
+    AppProcess.Uncertain -> R.string.custom_apps_uncertain
+    else -> null
+}
+
+private fun actionLabel(app: SyncCustomApp, managed: Boolean, connected: Boolean, state: AppProcess? = null) = when {
     connected && !app.browser -> R.string.custom_apps_address
+    state == AppProcess.Stopped || state is AppProcess.Exited -> if (app.browser) R.string.custom_apps_launch_app else R.string.custom_apps_start
+    state == AppProcess.Uncertain || (state is AppProcess.Running && !state.listening) -> R.string.custom_apps_again
+    state is AppProcess.Running && app.browser -> R.string.custom_apps_open
     !managed -> R.string.custom_apps_review
     app.browser -> R.string.custom_apps_open
     else -> R.string.custom_apps_connect
 }
 
 @Composable
-private fun AppRow(app: SyncCustomApp, managed: Boolean, connected: Boolean, enabled: Boolean, details: () -> Unit, connect: () -> Unit) {
+private fun AppRow(app: SyncCustomApp, managed: Boolean, connected: Boolean, enabled: Boolean, state: AppProcess?, details: () -> Unit, connect: () -> Unit) {
     val name = displayField(app.name)
     Column {
         Row(
@@ -400,7 +507,7 @@ private fun AppRow(app: SyncCustomApp, managed: Boolean, connected: Boolean, ena
                 Column(Modifier.weight(1f)) {
                     Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     Text(stringResource(R.string.custom_apps_port, app.port.toString()), style = MaterialTheme.typography.bodyMedium)
-                    val status = when {
+                    val status = processLabel(state) ?: when {
                         app.interactive -> R.string.custom_apps_interactive
                         managed -> R.string.custom_apps_managed
                         else -> R.string.custom_apps_unverified
@@ -411,7 +518,7 @@ private fun AppRow(app: SyncCustomApp, managed: Boolean, connected: Boolean, ena
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null)
             }
             if (!app.interactive) {
-                val label = stringResource(actionLabel(app, managed, connected))
+                val label = stringResource(actionLabel(app, managed, connected, state))
                 Button(
                     onClick = connect,
                     enabled = enabled,
@@ -424,7 +531,7 @@ private fun AppRow(app: SyncCustomApp, managed: Boolean, connected: Boolean, ena
 }
 
 @Composable
-private fun AppDetails(session: CustomAppsSession, app: SyncCustomApp, port: Int?, managed: Boolean, enabled: Boolean, connect: () -> Unit, detach: () -> Unit) {
+private fun AppDetails(session: CustomAppsSession, app: SyncCustomApp, port: Int?, managed: Boolean, enabled: Boolean, state: AppProcess?, connect: () -> Unit, forward: () -> Unit, stop: (Claim) -> Unit, detach: () -> Unit) {
     Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
             displayField(app.name),
@@ -437,13 +544,23 @@ private fun AppDetails(session: CustomAppsSession, app: SyncCustomApp, port: Int
         if (app.interactive) {
             Text(stringResource(R.string.custom_apps_interactive_hint))
         } else {
-            Text(stringResource(if (managed) R.string.custom_apps_managed else R.string.custom_apps_unverified))
+            Text(stringResource(processLabel(state) ?: if (managed) R.string.custom_apps_managed else R.string.custom_apps_unverified))
+            if (state == AppProcess.Unsupported || state == null) Text(stringResource(R.string.custom_apps_unavailable))
             Detail(stringResource(R.string.custom_apps_remote), "$APP_LOOPBACK:${app.port}")
             if (port != null) PhoneAddress(session, app, port, enabled, detach)
-            if (port == null || app.browser) {
+            if (port == null || app.browser || processLabel(state) != null) {
                 Button(onClick = connect, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text(stringResource(actionLabel(app, managed, port != null)))
+                    Text(stringResource(actionLabel(app, managed, false, state)))
                 }
+            }
+            if (state == AppProcess.Uncertain && port == null) {
+                TextButton(onClick = forward, enabled = enabled) { Text(stringResource(R.string.custom_apps_forward)) }
+            }
+            if (state is AppProcess.Running) {
+                TextButton(onClick = { state.claim?.let(stop) }, enabled = enabled && state.claim != null) {
+                    Text(stringResource(R.string.custom_apps_stop))
+                }
+                if (state.claim == null) Text(stringResource(R.string.custom_apps_no_stop))
             }
             Text(stringResource(R.string.custom_apps_trust), color = MaterialTheme.colorScheme.onSurfaceVariant)
         }

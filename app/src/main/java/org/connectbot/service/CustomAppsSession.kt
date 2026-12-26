@@ -30,6 +30,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -39,9 +40,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.connectbot.data.EntityIds
 import org.connectbot.data.SyncCustomApp
 import org.connectbot.di.CoroutineDispatchers
+import org.connectbot.transport.AppProcess
 import org.connectbot.transport.AppTunnel
+import org.connectbot.transport.Claim
 import org.connectbot.transport.CustomAppsResult
 import org.connectbot.transport.CustomAppsSource
+import org.connectbot.transport.StartResult
 import org.connectbot.transport.browser
 import org.connectbot.transport.phoneAddress
 import java.util.UUID
@@ -74,6 +78,8 @@ internal class CustomAppsSession(
     private val _pending = MutableStateFlow<SyncCustomApp?>(null)
     val pending = _pending.asStateFlow()
     private var action: Job? = null
+    private var foreground: Foreground? = null
+    private class Foreground(val isCurrent: () -> Boolean, val deliver: (Outcome) -> Unit)
 
     init {
         if (saved) {
@@ -101,47 +107,187 @@ internal class CustomAppsSession(
         if (readJob == null) refresh()
     }
 
+    // Only the owning session knows launch IDs. An unacknowledged launch stays
+    // outstanding until we observe its exit, a verified stop or a disconnect.
+    private data class Attempt(val id: UUID, val acknowledgedStop: Claim? = null)
+    private val launches = mutableMapOf<SyncCustomApp, Attempt>()
+    private val _processes = MutableStateFlow<Map<SyncCustomApp, AppProcess>>(emptyMap())
+    val processes = _processes.asStateFlow()
+    private val _change = MutableStateFlow<Change?>(null)
+    val change = _change.asStateFlow()
+    data class Change(val before: SyncCustomApp, val after: SyncCustomApp?)
+
+    fun acknowledgeChange() {
+        _change.value = null
+    }
+
+    private suspend fun inspect(app: SyncCustomApp): AppProcess {
+        val remote = source.processes ?: return AppProcess.Unsupported
+        val attempt = launches[app]
+        if (attempt?.acknowledgedStop != null) {
+            // A lost post-stop read is recoverable on Check again or refresh.
+            // Never resend Stop, or detach on an inconclusive observation.
+            if (remote.inspect(app, null) != AppProcess.Stopped) return AppProcess.Uncertain
+            launches.remove(app)
+            detach(app)
+            return AppProcess.Stopped
+        }
+        val state = remote.inspect(app, attempt?.id)
+        if (attempt != null && (state == AppProcess.Stopped || state == AppProcess.Unsupported)) return AppProcess.Uncertain
+        return state
+    }
+
+    private suspend fun load(catalogue: CustomAppsResult) {
+        val apps = (catalogue as? CustomAppsResult.Visible)?.apps.orEmpty().filterNot { it.interactive }
+        val managed = if (apps.isEmpty()) emptySet() else source.tunnels?.managedPorts?.invoke(apps.map { it.port }).orEmpty()
+        val states = mutableMapOf<SyncCustomApp, AppProcess>()
+        if (source.processes != null) {
+            // Discovery must stay usable on slow links and very large catalogues.
+            // Unvisited entries keep Check again, which probes just that app.
+            val eligible = apps.filter { it.scriptDigest != null }
+            for (app in eligible) states[app] = AppProcess.Uncertain
+            withTimeoutOrNull(5000L) {
+                for (app in eligible) states[app] = inspect(app)
+            }
+        }
+        synchronized(this) {
+            if (!lifetime.isActive) return
+            _processes.value = states
+            _result.value = if (catalogue is CustomAppsResult.Visible) catalogue.copy(managed = managed) else catalogue
+        }
+    }
+
     @Synchronized
     fun refresh() {
         if (!lifetime.isActive || readJob?.isActive == true || action?.isCompleted == false) return
         _result.value = null
-        readJob = scope.launch {
-            val catalogue = source.read()
-            val result = if (catalogue is CustomAppsResult.Visible && source.tunnels != null) {
-                val ports = catalogue.apps.filterNot { it.interactive }.map { it.port }
-                catalogue.copy(managed = source.tunnels.managedPorts(ports))
-            } else {
-                catalogue
+        readJob = scope.launch { load(source.read()) }
+    }
+
+    private suspend fun fresh(app: SyncCustomApp): CustomAppsResult.Visible? {
+        val now = source.read()
+        val updated = (now as? CustomAppsResult.Visible)?.apps?.find { it.id == app.id }
+        if (updated == app) return now
+        synchronized(this) {
+            if (!lifetime.isActive) return null
+            _result.value = now
+            _processes.value = emptyMap()
+            if (now is CustomAppsResult.Visible || now == CustomAppsResult.Problem.HIDDEN || now == CustomAppsResult.Problem.EMPTY) {
+                _change.value = Change(app, updated)
             }
-            synchronized(this@CustomAppsSession) {
-                if (lifetime.isActive) _result.value = result
-            }
+        }
+        load(now)
+        return null
+    }
+
+    enum class Outcome { READY, REVIEW, UNAVAILABLE, FAILED, INVALID_PATH, UPDATED, START_REFUSED, STOP_FAILED }
+
+    sealed interface Request {
+        data object Connect : Request
+        data object Start : Request
+        data object Check : Request
+        data class Stop(val claim: Claim) : Request
+    }
+
+    private val _request = MutableStateFlow<Request?>(null)
+    val request = _request.asStateFlow()
+
+    private fun report(app: SyncCustomApp, state: AppProcess) {
+        synchronized(this) {
+            if (lifetime.isActive) _processes.value = processes.value + (app to state)
         }
     }
 
-    enum class Outcome { READY, REVIEW, UNAVAILABLE, FAILED, INVALID_PATH }
+    private suspend fun manage(app: SyncCustomApp, revision: String, request: Request): Outcome? {
+        val remote = source.processes ?: return Outcome.UPDATED
+        var state = inspect(app)
+        report(app, state)
+        if (request is Request.Stop) {
+            val attempt = launches[app] ?: return Outcome.STOP_FAILED
+            if ((state as? AppProcess.Running)?.claim != request.claim || attempt.id != request.claim.launch) return Outcome.STOP_FAILED
+            report(app, AppProcess.Uncertain)
+            if (!remote.stop(app, revision, request.claim)) return Outcome.STOP_FAILED
+            launches[app] = attempt.copy(acknowledgedStop = request.claim)
+            val after = inspect(app)
+            report(app, after)
+            return if (after == AppProcess.Stopped) Outcome.UPDATED else Outcome.STOP_FAILED
+        }
+        if (request == Request.Start && (state == AppProcess.Stopped || state is AppProcess.Exited)) {
+            val id = UUID.randomUUID()
+            val previous = launches.put(app, Attempt(id))
+            report(app, AppProcess.Uncertain)
+            if (remote.start(app, revision, id, previous?.id) == StartResult.REFUSED) {
+                // Only a definite refusal before invocation can roll back the ID.
+                if (previous == null) launches.remove(app) else launches[app] = previous
+                report(app, inspect(app))
+                return Outcome.START_REFUSED
+            }
+            state = inspect(app)
+        }
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            report(app, state)
+            when (state) {
+                is AppProcess.Running -> {
+                    if (app.browser && state.listening) return null
+                    if (!app.browser || state.claim == null) return Outcome.UPDATED
+                }
 
-    // This job belongs to the connection. The sheet cancels it on pause/dismissal.
-    // Only completed tunnels survive a detached UI. No launch event is replayed.
+                AppProcess.Uncertain -> if (launches[app] == null || request == Request.Check) return Outcome.UPDATED
+
+                else -> return Outcome.UPDATED
+            }
+            delay(1000)
+            state = inspect(app)
+        }
+    }
+
+    // Recheck the same wrapper after HTTP readiness. A desktop restart can
+    // replace both the lease and listener while the tunnel is being probed.
+    private suspend fun sameListener(app: SyncCustomApp): Boolean {
+        val before = processes.value[app] as? AppProcess.Running ?: return false
+        val after = inspect(app)
+        report(app, after)
+        return before.listening && before == after
+    }
+
+    // The sheet owns browser handoff only. A cancelled wait never sends Stop.
     @Synchronized
     fun connect(
         app: SyncCustomApp,
         confirmed: Boolean,
         alternate: Boolean,
         isCurrent: () -> Boolean = { true },
+        request: Request = Request.Connect,
         deliver: (Outcome) -> Unit,
     ) {
         val catalogue = result.value as? CustomAppsResult.Visible ?: return
         val tunnels = source.tunnels ?: return
-        if (!lifetime.isActive || action?.isCompleted == false || app.interactive || app !in catalogue.apps) return
+        if (!lifetime.isActive || action?.isCompleted == false || change.value != null || app.interactive || app !in catalogue.apps) return
+        val previous = processes.value[app]
+        when (request) {
+            Request.Start -> if (previous != AppProcess.Stopped && previous !is AppProcess.Exited) return
+            is Request.Stop -> if ((previous as? AppProcess.Running)?.claim != request.claim) return
+            else -> Unit
+        }
+        foreground = Foreground(isCurrent, deliver)
+        _request.value = request
         _pending.value = app
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var provisional: AppTunnel? = null
             try {
                 val outcome = try {
                     withTimeoutOrNull(30_000L) {
-                        if (app.phoneAddress(app.port) == null) return@withTimeoutOrNull Outcome.INVALID_PATH
-                        if (!confirmed && (app.port !in catalogue.managed || app.port !in tunnels.managedPorts(listOf(app.port)))) {
+                        val current = fresh(app) ?: return@withTimeoutOrNull Outcome.UPDATED
+                        if (request !is Request.Stop && app.phoneAddress(app.port) == null) return@withTimeoutOrNull Outcome.INVALID_PATH
+                        val managing = request != Request.Connect
+                        if (managing) {
+                            val revision = current.revision ?: return@withTimeoutOrNull Outcome.UPDATED
+                            val done = manage(app, revision, request)
+                            if (fresh(app) == null) return@withTimeoutOrNull Outcome.UPDATED
+                            if (done != null) return@withTimeoutOrNull done
+                        }
+                        if (!confirmed && ((!managing && app.port !in catalogue.managed) || app.port !in tunnels.managedPorts(listOf(app.port)))) {
                             return@withTimeoutOrNull Outcome.REVIEW
                         }
                         val existing = connections.value[app]
@@ -149,19 +295,35 @@ internal class CustomAppsSession(
                         val tunnel = connections.value[app] ?: tunnels.bind(app.port, alternate)?.also { provisional = it }
                             ?: return@withTimeoutOrNull if (alternate) Outcome.FAILED else Outcome.UNAVAILABLE
                         currentCoroutineContext().ensureActive()
-                        if (!tunnel.active()) return@withTimeoutOrNull Outcome.FAILED
                         val address = app.phoneAddress(tunnel.port) ?: return@withTimeoutOrNull Outcome.INVALID_PATH
-                        if (!tunnel.ready(address.takeIf { app.browser }) || !tunnel.active()) return@withTimeoutOrNull Outcome.FAILED
+                        while (tunnel.active() && !tunnel.ready(address.takeIf { app.browser })) {
+                            if (!managing) return@withTimeoutOrNull Outcome.FAILED
+                            delay(1000)
+                            if (app.port !in tunnels.managedPorts(listOf(app.port))) return@withTimeoutOrNull Outcome.REVIEW
+                        }
+                        if (!tunnel.active()) return@withTimeoutOrNull Outcome.FAILED
+                        if (fresh(app) == null) return@withTimeoutOrNull Outcome.UPDATED
+                        if (managing && !sameListener(app)) return@withTimeoutOrNull Outcome.UPDATED
+                        if (!confirmed && app.port !in tunnels.managedPorts(listOf(app.port))) return@withTimeoutOrNull Outcome.REVIEW
                         Outcome.READY
                     } ?: Outcome.FAILED
                 } catch (_: Exception) {
                     currentCoroutineContext().ensureActive()
                     Outcome.FAILED
                 }
+                // Close a provisional listener before offering a reviewed connection.
+                // An existing tunnel still belongs to the session.
+                if (outcome == Outcome.REVIEW) {
+                    provisional?.let {
+                        provisional = null
+                        stop(it)
+                    }
+                }
+                // Readiness failure describes the endpoint. Only inspection or a
+                // pending mutation can invalidate the last verified process claim.
                 withContext(dispatchers.main) {
-                    // The active bridge can change before Compose disposes its previous sheet.
-                    // Leave a rejected first bind provisional so finally releases it.
-                    if (!isCurrent()) return@withContext
+                    val ui = synchronized(this@CustomAppsSession) { foreground } ?: return@withContext
+                    if (!ui.isCurrent()) return@withContext
                     val response = synchronized(this@CustomAppsSession) {
                         if (!lifetime.isActive || action?.isCancelled == true) return@withContext
                         if (outcome == Outcome.REVIEW) _result.value = catalogue.copy(managed = catalogue.managed - app.port)
@@ -173,7 +335,7 @@ internal class CustomAppsSession(
                         }
                         outcome
                     }
-                    deliver(response)
+                    ui.deliver(response)
                 }
             } finally {
                 provisional?.let { stop(it) }
@@ -183,8 +345,10 @@ internal class CustomAppsSession(
         job.invokeOnCompletion {
             synchronized(this) {
                 if (action === job) {
+                    foreground = null
                     action = null
                     _pending.value = null
+                    _request.value = null
                 }
             }
         }
@@ -204,7 +368,10 @@ internal class CustomAppsSession(
 
     @Synchronized
     fun cancel() {
-        action?.cancel()
+        foreground = null
+        // Finish verification after a confirmed stop even if the user returns
+        // to the terminal. Disconnect still cancels the whole session.
+        if (request.value !is Request.Stop) action?.cancel()
     }
 
     @OptIn(DelicateCoroutinesApi::class)
@@ -228,7 +395,11 @@ internal class CustomAppsSession(
 
     @Synchronized
     fun close() {
+        foreground = null
         lifetime.cancel()
+        _change.value = null
+        _request.value = null
+        _processes.value = emptyMap()
         _result.value = null
         _pending.value = null
         connections.value.keys.forEach(::detach)

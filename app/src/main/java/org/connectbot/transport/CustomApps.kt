@@ -26,12 +26,17 @@ import org.connectbot.data.SyncCustomApp
 import org.connectbot.data.SyncCustomApps
 import org.connectbot.data.SyncCustomAppsReader
 import org.connectbot.data.entity.Host
+import org.connectbot.data.sha256
 import org.connectbot.sshlib.SessionExit
 import org.connectbot.sshlib.SshClient
 import java.io.ByteArrayOutputStream
 
 internal sealed interface CustomAppsResult {
-    data class Visible(val apps: List<SyncCustomApp>, val managed: Set<Int> = emptySet()) : CustomAppsResult
+    data class Visible(
+        val apps: List<SyncCustomApp>,
+        val managed: Set<Int> = emptySet(),
+        val revision: String? = null,
+    ) : CustomAppsResult
     enum class Problem : CustomAppsResult {
         EMPTY,
         HIDDEN,
@@ -46,7 +51,12 @@ internal sealed interface CustomAppsResult {
     }
 }
 
-internal class CustomAppsSource(val host: Host, val tunnels: AppTunnelSource? = null, val read: suspend () -> CustomAppsResult)
+internal class CustomAppsSource(
+    val host: Host,
+    val tunnels: AppTunnelSource? = null,
+    val processes: ManagedApps? = null,
+    val read: suspend () -> CustomAppsResult,
+)
 
 // Only constants go into exec. Check search permission on parent directories so an
 // inaccessible Sync directory isn't reported as an unconfigured account.
@@ -72,7 +82,7 @@ internal suspend fun SshClient.readCustomApps(): CustomAppsResult = readMetadata
     failure = { it },
 ) { status, bytes ->
     when (status) {
-        0L -> parseCatalogue(bytes)
+        0L -> parseCatalogue(bytes.toByteArray())
         40L -> CustomAppsResult.Problem.ABSENT
         41L -> CustomAppsResult.Problem.DENIED
         else -> CustomAppsResult.Problem.FAILED
@@ -86,7 +96,7 @@ internal suspend fun SshClient.managedPorts(ports: List<Int>): Set<Int> {
     }
 }
 
-private suspend fun <T> SshClient.readMetadata(
+internal suspend fun <T> SshClient.readMetadata(
     command: String,
     timeoutMs: Long,
     limit: Int,
@@ -120,7 +130,7 @@ private suspend fun <T> SshClient.readMetadata(
     failure(CustomAppsResult.Problem.FAILED)
 }
 
-private fun parseCatalogue(bytes: ByteArrayOutputStream): CustomAppsResult = when (val result = SyncCustomAppsReader.read(bytes.toByteArray())) {
+private fun parseCatalogue(bytes: ByteArray): CustomAppsResult = when (val result = SyncCustomAppsReader.read(bytes)) {
     SyncCustomApps.Invalid -> CustomAppsResult.Problem.MALFORMED
 
     SyncCustomApps.Unsupported -> CustomAppsResult.Problem.UNSUPPORTED
@@ -132,7 +142,7 @@ private fun parseCatalogue(bytes: ByteArrayOutputStream): CustomAppsResult = whe
         when {
             result.apps.isEmpty() -> CustomAppsResult.Problem.EMPTY
             visible.isEmpty() -> CustomAppsResult.Problem.HIDDEN
-            else -> CustomAppsResult.Visible(visible)
+            else -> CustomAppsResult.Visible(visible, revision = bytes.sha256())
         }
     }
 }
