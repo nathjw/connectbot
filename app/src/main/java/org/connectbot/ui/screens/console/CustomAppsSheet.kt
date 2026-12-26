@@ -29,7 +29,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -48,52 +52,138 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import org.connectbot.R
 import org.connectbot.data.SyncCustomApp
 import org.connectbot.service.CustomAppsSession
+import org.connectbot.service.CustomAppsSession.Outcome
+import org.connectbot.transport.APP_LOOPBACK
 import org.connectbot.transport.CustomAppsResult
 import org.connectbot.transport.CustomAppsResult.Problem
+import org.connectbot.transport.browser
+import org.connectbot.transport.phoneAddress
+import org.connectbot.util.UrlUtils
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun CustomAppsSheet(session: CustomAppsSession, onDismiss: () -> Unit) {
+internal fun CustomAppsSheet(
+    session: CustomAppsSession,
+    isCurrent: () -> Boolean = { true },
+    openBrowser: ((String) -> Boolean)? = null,
+    onDismiss: () -> Unit,
+) {
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val connections by session.connections.collectAsState()
+    val pending by session.pending.collectAsState()
+    DisposableEffect(session, lifecycle) {
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) session.cancel() }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            session.cancel()
+        }
+    }
     val result by session.result.collectAsState()
     val load by session.loadOnConnect.collectAsState()
     val listState = rememberLazyListState()
     // Save only navigation, never remote definitions.
     var selected by rememberSaveable { mutableStateOf<Int?>(null) }
-    val app = selected?.let { (result as? CustomAppsResult.Visible)?.apps?.getOrNull(it) }
+    val catalogue = result as? CustomAppsResult.Visible
+    val entries = catalogue?.apps.orEmpty()
+    val app = selected?.let(entries::getOrNull)
+    var prompt by remember { mutableStateOf<ConnectionPrompt?>(null) }
+    var problem by remember { mutableStateOf<Int?>(null) }
+    var retry by remember { mutableStateOf<SyncCustomApp?>(null) }
+
+    fun dismiss() {
+        session.cancel()
+        onDismiss()
+    }
+
+    fun connect(entry: SyncCustomApp, confirmed: Boolean = false, alternate: Boolean = false) {
+        prompt = null
+        retry = null
+        problem = null
+        if (!confirmed && entry.port !in catalogue?.managed.orEmpty()) {
+            prompt = ConnectionPrompt(entry, false, false)
+            return
+        }
+        session.connect(entry, confirmed, alternate) { outcome ->
+            if (lifecycle.currentState != Lifecycle.State.RESUMED || !isCurrent()) return@connect
+            when (outcome) {
+                Outcome.REVIEW -> prompt = ConnectionPrompt(entry, false, false)
+
+                Outcome.UNAVAILABLE -> prompt = ConnectionPrompt(entry, true, confirmed)
+
+                Outcome.FAILED -> {
+                    retry = entry
+                    problem = R.string.custom_apps_failed_endpoint
+                }
+
+                Outcome.INVALID_PATH -> problem = R.string.custom_apps_invalid
+
+                Outcome.READY -> {
+                    val tunnel = session.connections.value[entry] ?: return@connect
+                    if (!tunnel.active()) return@connect
+                    if (entry.browser) {
+                        val url = entry.phoneAddress(tunnel.port) ?: return@connect
+                        val opened = openBrowser?.invoke(url) ?: UrlUtils.openUrl(context, url).isSuccess
+                        if (!opened) problem = R.string.custom_apps_no_browser
+                    }
+                    if (!entry.browser || problem != null) selected = entries.indexOf(entry)
+                }
+            }
+        }
+    }
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = ::dismiss,
         sheetState = rememberBottomSheetState(
             initialValue = SheetValue.Hidden,
             enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
         ),
     ) {
-        BackHandler(enabled = app != null) { selected = null }
+        BackHandler(enabled = app != null || pending != null) {
+            if (pending != null) session.cancel() else selected = null
+        }
+        prompt?.let { request ->
+            ConfirmConnection(request, session.destination, { prompt = null }) {
+                connect(request.app, confirmed = !request.alternate || request.confirmed, alternate = request.alternate)
+            }
+        }
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (app != null) {
-                IconButton(onClick = { selected = null }, modifier = Modifier.size(48.dp)) {
+                IconButton(onClick = {
+                    session.cancel()
+                    selected = null
+                }, modifier = Modifier.size(48.dp)) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.button_back))
                 }
             }
@@ -103,12 +193,34 @@ internal fun CustomAppsSheet(session: CustomAppsSession, onDismiss: () -> Unit) 
                 style = MaterialTheme.typography.titleLarge,
             )
             if (app == null) {
-                IconButton(onClick = session::refresh, enabled = result != null, modifier = Modifier.size(48.dp)) {
+                IconButton(onClick = {
+                    problem = null
+                    session.refresh()
+                }, enabled = result != null && pending == null, modifier = Modifier.size(48.dp)) {
                     Icon(Icons.Default.Refresh, stringResource(R.string.custom_apps_refresh))
                 }
             }
-            IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
+            IconButton(onClick = ::dismiss, modifier = Modifier.size(48.dp)) {
                 Icon(Icons.Default.Close, stringResource(R.string.custom_apps_close))
+            }
+        }
+        if (pending != null) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            Row(Modifier.padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.custom_apps_checking), Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite })
+                TextButton(onClick = session::cancel) { Text(stringResource(R.string.button_cancel)) }
+            }
+        }
+        problem?.let { message ->
+            Text(
+                stringResource(message),
+                Modifier.padding(horizontal = 20.dp, vertical = 8.dp).semantics { liveRegion = LiveRegionMode.Assertive },
+                color = MaterialTheme.colorScheme.error,
+            )
+            retry?.let { entry ->
+                TextButton(onClick = { connect(entry) }, modifier = Modifier.padding(horizontal = 12.dp)) {
+                    Text(stringResource(R.string.custom_apps_retry))
+                }
             }
         }
         LazyColumn(state = if (app == null) listState else rememberLazyListState()) {
@@ -122,7 +234,13 @@ internal fun CustomAppsSheet(session: CustomAppsSession, onDismiss: () -> Unit) 
                 HorizontalDivider()
             }
             if (app != null) {
-                item { AppDetails(app) }
+                item {
+                    AppDetails(session, app, connections[app]?.port, app.port in catalogue?.managed.orEmpty(), pending == null, { connect(app) }) {
+                        session.detach(app)
+                        problem = null
+                        selected = null
+                    }
+                }
             } else {
                 item {
                     if (session.saved) {
@@ -131,6 +249,15 @@ internal fun CustomAppsSheet(session: CustomAppsSession, onDismiss: () -> Unit) 
                         Text(stringResource(R.string.custom_apps_temporary), Modifier.padding(20.dp))
                     }
                     HorizontalDivider()
+                }
+                // A refresh can hide or change an entry. Keep its existing handle closable.
+                connections.filterKeys { it !in entries }.forEach { (entry, tunnel) ->
+                    item {
+                        Column(Modifier.padding(20.dp)) {
+                            Text(stringResource(R.string.custom_apps_removed))
+                            PhoneAddress(session, entry, tunnel.port, pending == null) { session.detach(entry) }
+                        }
+                    }
                 }
                 when (val current = result) {
                     null -> item {
@@ -141,7 +268,12 @@ internal fun CustomAppsSheet(session: CustomAppsSession, onDismiss: () -> Unit) 
                     is Problem -> item { CatalogueMessage(current, session::refresh) }
 
                     is CustomAppsResult.Visible -> itemsIndexed(current.apps) { index, entry ->
-                        AppRow(entry) { selected = index }
+                        AppRow(entry, entry.port in current.managed, entry in connections, pending == null, {
+                            problem = null
+                            selected = index
+                        }) {
+                            if (entry in connections && !entry.browser) selected = index else connect(entry)
+                        }
                     }
                 }
             }
@@ -200,27 +332,92 @@ private fun displayField(value: String): String {
     return stringResource(R.string.custom_apps_truncated, value.substring(0, end))
 }
 
+private data class ConnectionPrompt(val app: SyncCustomApp, val alternate: Boolean, val confirmed: Boolean)
+
 @Composable
-private fun AppRow(app: SyncCustomApp, onClick: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth()
-            .clickable(onClickLabel = stringResource(R.string.custom_apps_details), role = Role.Button, onClick = onClick)
-            .heightIn(min = 48.dp).padding(horizontal = 20.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        Icon(if (app.interactive) Icons.Default.Terminal else Icons.Default.Apps, null, tint = MaterialTheme.colorScheme.primary)
-        Column(Modifier.weight(1f)) {
-            Text(displayField(app.name), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(stringResource(R.string.custom_apps_port, app.port.toString()), style = MaterialTheme.typography.bodyMedium)
-            if (app.interactive) Text(stringResource(R.string.custom_apps_interactive), color = MaterialTheme.colorScheme.primary)
+private fun ConfirmConnection(request: ConnectionPrompt, destination: String, cancel: () -> Unit, confirm: () -> Unit) {
+    val app = request.app
+    AlertDialog(
+        onDismissRequest = cancel,
+        title = {
+            Text(
+                if (request.alternate) {
+                    stringResource(R.string.custom_apps_conflict, app.port.toString())
+                } else {
+                    stringResource(R.string.custom_apps_review_title)
+                },
+            )
+        },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(displayField(app.name), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(destination, style = MaterialTheme.typography.titleMedium)
+                Detail(stringResource(R.string.custom_apps_remote), "$APP_LOOPBACK:${app.port}")
+                Text(stringResource(if (request.alternate) R.string.custom_apps_alternate_message else R.string.custom_apps_review_message))
+                Text(stringResource(R.string.custom_apps_trust))
+            }
+        },
+        confirmButton = {
+            Button(onClick = confirm, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(stringResource(if (request.alternate) R.string.custom_apps_alternate else actionLabel(app, true, false)))
+            }
+        },
+        dismissButton = { TextButton(onClick = cancel) { Text(stringResource(R.string.button_cancel)) } },
+    )
+}
+
+private fun actionLabel(app: SyncCustomApp, managed: Boolean, connected: Boolean) = when {
+    connected && !app.browser -> R.string.custom_apps_address
+    !managed -> R.string.custom_apps_review
+    app.browser -> R.string.custom_apps_open
+    else -> R.string.custom_apps_connect
+}
+
+@Composable
+private fun AppRow(app: SyncCustomApp, managed: Boolean, connected: Boolean, enabled: Boolean, details: () -> Unit, connect: () -> Unit) {
+    val name = displayField(app.name)
+    Column {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                Modifier.weight(1f)
+                    .clickable(enabled = enabled, onClickLabel = stringResource(R.string.custom_apps_details), role = Role.Button, onClick = details)
+                    .heightIn(min = 48.dp).padding(vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(if (app.interactive) Icons.Default.Terminal else Icons.Default.Apps, null, tint = MaterialTheme.colorScheme.primary)
+                Column(Modifier.weight(1f)) {
+                    Text(name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text(stringResource(R.string.custom_apps_port, app.port.toString()), style = MaterialTheme.typography.bodyMedium)
+                    val status = when {
+                        app.interactive -> R.string.custom_apps_interactive
+                        managed -> R.string.custom_apps_managed
+                        else -> R.string.custom_apps_unverified
+                    }
+                    Text(stringResource(status), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (connected) Text(stringResource(R.string.custom_apps_connected), color = MaterialTheme.colorScheme.primary)
+                }
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null)
+            }
+            if (!app.interactive) {
+                val label = stringResource(actionLabel(app, managed, connected))
+                Button(
+                    onClick = connect,
+                    enabled = enabled,
+                    modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "$label $name" },
+                ) { Text(label) }
+            }
         }
-        Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null)
+        HorizontalDivider()
     }
 }
 
 @Composable
-private fun AppDetails(app: SyncCustomApp) {
+private fun AppDetails(session: CustomAppsSession, app: SyncCustomApp, port: Int?, managed: Boolean, enabled: Boolean, connect: () -> Unit, detach: () -> Unit) {
     Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text(
             displayField(app.name),
@@ -230,12 +427,42 @@ private fun AppDetails(app: SyncCustomApp) {
             overflow = TextOverflow.Ellipsis,
         )
         Text(stringResource(R.string.custom_apps_port, app.port.toString()))
+        if (app.interactive) {
+            Text(stringResource(R.string.custom_apps_interactive_hint))
+        } else {
+            Text(stringResource(if (managed) R.string.custom_apps_managed else R.string.custom_apps_unverified))
+            Detail(stringResource(R.string.custom_apps_remote), "$APP_LOOPBACK:${app.port}")
+            if (port != null) PhoneAddress(session, app, port, enabled, detach)
+            if (port == null || app.browser) {
+                Button(onClick = connect, enabled = enabled, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(stringResource(actionLabel(app, managed, port != null)))
+                }
+            }
+            Text(stringResource(R.string.custom_apps_trust), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        HorizontalDivider()
         Text(stringResource(R.string.custom_apps_launch), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
         Detail(stringResource(R.string.custom_apps_interactive), stringResource(if (app.interactive) R.string.yes else R.string.no))
         Detail(stringResource(R.string.custom_apps_auto), stringResource(if (app.autoOpen) R.string.yes else R.string.no))
         Detail(stringResource(R.string.custom_apps_path), displayField(app.path))
-        HorizontalDivider()
-        Text(stringResource(R.string.custom_apps_read_only), color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun PhoneAddress(session: CustomAppsSession, app: SyncCustomApp, port: Int, enabled: Boolean, detach: () -> Unit) {
+    val label = stringResource(R.string.custom_apps_phone)
+    val address = app.phoneAddress(port) ?: return
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(stringResource(R.string.custom_apps_connected), color = MaterialTheme.colorScheme.primary)
+        Text(label, style = MaterialTheme.typography.labelLarge)
+        SelectionContainer { Text(address, style = MaterialTheme.typography.titleMedium) }
+        Row {
+            TextButton(onClick = { session.copyAddress(app, label) }) {
+                Text(stringResource(R.string.custom_apps_copy))
+            }
+            TextButton(onClick = detach, enabled = enabled) { Text(stringResource(R.string.custom_apps_detach)) }
+        }
+        Text(stringResource(R.string.custom_apps_keep))
     }
 }
 

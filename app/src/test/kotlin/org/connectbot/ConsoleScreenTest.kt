@@ -53,6 +53,8 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -77,6 +79,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -111,6 +114,8 @@ import org.connectbot.terminal.ProgressState
 import org.connectbot.terminal.TerminalDimensions
 import org.connectbot.terminal.TerminalEmulator
 import org.connectbot.terminal.TerminalEmulatorFactory
+import org.connectbot.transport.AppTunnel
+import org.connectbot.transport.AppTunnelSource
 import org.connectbot.transport.CustomAppsResult
 import org.connectbot.transport.CustomAppsSource
 import org.connectbot.ui.LocalTerminalManager
@@ -268,7 +273,7 @@ class ConsoleScreenTest {
         val directory = System.getenv("CONNECTBOT_SCREENSHOT_DIR") ?: return
         val image = composeTestRule.runOnIdle {
             val console = composeTestRule.activity.window.decorView
-            val sheet = requireNotNull(ShadowDialog.getLatestDialog().window).decorView
+            val sheet = requireNotNull(ShadowDialog.getShownDialogs().last { it.isShowing }.window).decorView
             Bitmap.createBitmap(console.width, console.height, Bitmap.Config.ARGB_8888).also {
                 val canvas = Canvas(it)
                 console.draw(canvas)
@@ -322,6 +327,121 @@ class ConsoleScreenTest {
         composeTestRule.onNodeWithTag("terminal").assertIsDisplayed().assertIsFocused()
         composeTestRule.onNodeWithContentDescription("Custom Apps").performClick()
         composeTestRule.onNodeWithText("Example service").assertIsDisplayed()
+        apps.close()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w390dp-h844dp-xhdpi-qwerty")
+    fun customAppsReviewConflictCopyCloseAndReattach() {
+        val io = StandardTestDispatcher()
+        val api = SyncCustomApp("1", "Metrics", 8070, true, false, false, "/")
+        val web = api.copy(id = "2", name = "Notebook", port = 8090, autoOpen = true, path = "/projects/demo/")
+        val other = api.copy(id = "3", name = "Search", port = 8271)
+        val binds = mutableListOf<Int>()
+        var stops = 0
+        val source = AppTunnelSource({ setOf(web.port, other.port) }) { port, alternate ->
+            binds.add(port)
+            if (alternate) AppTunnel(47892, { true }, { it == null }) { stops++ } else null
+        }
+        val apps = CustomAppsSession(
+            composeTestRule.activity,
+            CustomAppsSource(Host(username = "dev", hostname = "spark-01"), source) { CustomAppsResult.Visible(listOf(web, other, api)) },
+            TestScope(io),
+            CoroutineDispatchers(io, io, io),
+        )
+        io.scheduler.runCurrent()
+        openShortcutConsole(apps = apps)
+        composeTestRule.onNodeWithContentDescription("More options").performClick()
+        composeTestRule.onNodeWithText("Custom Apps").performScrollTo().performClick()
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("Open").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Connect").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Unverified").assertIsDisplayed()
+        captureSheet("services")
+        composeTestRule.onNodeWithText("Review").performClick()
+        composeTestRule.onNodeWithText("127.0.0.1:8070").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Cancel").performClick()
+        assertTrue(binds.isEmpty())
+        composeTestRule.onNodeWithText("Review").performClick()
+        composeTestRule.onAllNodesWithText("Connect").onLast().performClick()
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("Phone port 8070 unavailable").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Use another port").performClick()
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("127.0.0.1:47892").assertIsDisplayed()
+        composeTestRule.onNodeWithText("127.0.0.1:8070").assertIsDisplayed()
+        captureSheet("mapping")
+        composeTestRule.onNodeWithText("Copy").performClick()
+        io.scheduler.runCurrent()
+        composeTestRule.runOnIdle {
+            val clipboard = composeTestRule.activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            assertEquals("127.0.0.1:47892", clipboard.primaryClip?.getItemAt(0)?.text.toString())
+        }
+        composeTestRule.runOnIdle { (ShadowDialog.getShownDialogs().last { it.isShowing } as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
+        composeTestRule.onNodeWithText("Connected").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Unverified").assertIsDisplayed()
+        captureSheet("connected")
+        composeTestRule.onNodeWithText("Metrics").performClick()
+        composeTestRule.onNodeWithText("Close tunnel").performClick()
+        io.scheduler.runCurrent()
+        assertEquals(1, stops)
+        composeTestRule.onNodeWithText("Review").performClick()
+        composeTestRule.onAllNodesWithText("Connect").onLast().performClick()
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("Use another port").performClick()
+        io.scheduler.runCurrent()
+        assertEquals(List(4) { api.port }, binds)
+        apps.close()
+        io.scheduler.runCurrent()
+        assertEquals(2, stops)
+    }
+
+    @Test
+    fun customAppsOneTapBrowserReturnRotationAndLeavingDuringReadiness() {
+        val io = StandardTestDispatcher()
+        val web = SyncCustomApp("1", "Notebook", 8090, true, true, false, "/nested/path")
+        val pending = CompletableDeferred<Boolean>()
+        val launches = mutableListOf<String>()
+        var checks = 0
+        var binds = 0
+        val source = AppTunnelSource({ setOf(web.port) }) { port, _ ->
+            binds++
+            AppTunnel(port, { true }, { if (++checks == 1) true else pending.await() }) {}
+        }
+        val apps = CustomAppsSession(
+            composeTestRule.activity,
+            CustomAppsSource(Host(username = "dev", hostname = "workstation"), source) { CustomAppsResult.Visible(listOf(web)) },
+            TestScope(io),
+            CoroutineDispatchers(io, io, io),
+        )
+        apps.open()
+        io.scheduler.runCurrent()
+        val restoration = StateRestorationTester(composeTestRule)
+        val visible = mutableStateOf(true)
+        var current = true
+        restoration.setContent {
+            if (visible.value) ConnectBotTheme { CustomAppsSheet(apps, isCurrent = { current }, openBrowser = launches::add) {} }
+        }
+        composeTestRule.onNodeWithText("Open").performClick()
+        io.scheduler.runCurrent()
+        assertEquals(listOf("http://127.0.0.1:8090/nested/path"), launches)
+        restoration.emulateSavedInstanceStateRestore()
+        composeTestRule.onNodeWithText("Connected").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Open").performClick()
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("Checking the service…").assertIsDisplayed()
+        current = false
+        pending.complete(true)
+        io.scheduler.runCurrent()
+        assertEquals(1, launches.size)
+        current = true
+        composeTestRule.onNodeWithText("Open").performClick()
+        composeTestRule.runOnIdle { visible.value = false }
+        composeTestRule.waitForIdle()
+        io.scheduler.runCurrent()
+        assertEquals(1, binds)
+        assertEquals(1, launches.size)
         apps.close()
     }
 
@@ -745,9 +865,12 @@ class ConsoleScreenTest {
         composeTestRule.onNodeWithText(reconnect).assertDoesNotExist()
         composeTestRule.runOnUiThread {
             `when`(bridge.isDisconnected).thenReturn(true)
+            `when`(bridge.lostAppTunnels).thenReturn(true)
             `when`(bridge.disconnectReason).thenReturn(DisconnectReason.REMOTE_EOF)
             states.value = states.value.copy(revision = states.value.revision + 1)
         }
+        val lost = composeTestRule.activity.getString(R.string.custom_apps_lost)
+        composeTestRule.onNodeWithText(lost).assertIsDisplayed()
         composeTestRule.onNodeWithText(reconnect).assertIsDisplayed()
 
         composeTestRule.runOnUiThread {
@@ -755,6 +878,7 @@ class ConsoleScreenTest {
             states.value = states.value.copy(revision = states.value.revision + 1)
         }
         composeTestRule.onNodeWithText(reconnect).assertDoesNotExist()
+        composeTestRule.onNodeWithText(lost).assertDoesNotExist()
     }
 
     @Test

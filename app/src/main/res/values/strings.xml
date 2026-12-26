@@ -782,8 +782,56 @@
 	<string name="custom_apps_path">Path</string>
 	<!-- Marks the displayed prefix of an unusually long remote app name or path. -->
 	<string name="custom_apps_truncated">%1$s…</string>
-	<!-- Capability limits in app details. -->
-	<string name="custom_apps_read_only">Read-only. ConnectBot can’t launch or open this app, verify a script is installed, or check whether a service is running.</string>
+	<!-- Primary action for a web service. -->
+	<string name="custom_apps_open">Open</string>
+	<!-- Primary action to obtain a local address. -->
+	<string name="custom_apps_connect">Connect</string>
+	<!-- Primary action when service ownership is uncertain. -->
+	<string name="custom_apps_review">Review</string>
+	<!-- Action to view an existing tunnel. -->
+	<string name="custom_apps_address">Address</string>
+	<!-- Remote ownership cannot be established. -->
+	<string name="custom_apps_unverified">Unverified</string>
+	<!-- Remote listener belongs to the Sync process group. -->
+	<string name="custom_apps_managed">Managed by Sync</string>
+	<!-- Local tunnel status, independent of the remote service. -->
+	<string name="custom_apps_connected">Connected</string>
+	<!-- Label for the selectable local endpoint. -->
+	<string name="custom_apps_phone">On this phone</string>
+	<!-- Remote endpoint inside the connected host. -->
+	<string name="custom_apps_remote">Remote destination</string>
+	<!-- Button to copy the phone address. -->
+	<string name="custom_apps_copy">Copy</string>
+	<!-- Release the local listener only. -->
+	<string name="custom_apps_detach">Close tunnel</string>
+	<!-- Explanation below the local endpoint. -->
+	<string name="custom_apps_keep">Keep SSH connected while using this address. Closing the tunnel leaves the host process alone.</string>
+	<!-- Security note about forwarded services. -->
+	<string name="custom_apps_trust">SSH protects the connection to the host. The service may still require sign-in.</string>
+	<!-- Title of the unverified service confirmation. -->
+	<string name="custom_apps_review_title">Unverified service</string>
+	<!-- Ask the user to check the SSH account and destination before forwarding. -->
+	<string name="custom_apps_review_message">ConnectBot can’t verify which app owns this port. Continue only if you recognize the account, host and port.</string>
+	<!-- Title when the local listener could not be created. -->
+	<string name="custom_apps_conflict">Phone port %1$s unavailable</string>
+	<!-- Warn before binding a different local port. -->
+	<string name="custom_apps_alternate_message">Use another available port on this phone? Apps that require a fixed origin may not work. Other listeners will stay open.</string>
+	<!-- Explicit consent to use an OS-assigned phone port. -->
+	<string name="custom_apps_alternate">Use another port</string>
+	<!-- Progress message while waiting for the service. -->
+	<string name="custom_apps_checking">Checking the service…</string>
+	<!-- Error after a failed readiness check. -->
+	<string name="custom_apps_failed_endpoint">Couldn’t reach the service. Check that it’s listening and SSH allows forwarding.</string>
+	<!-- Rejected unsafe path. -->
+	<string name="custom_apps_invalid">The browser path is invalid or too long. Check the URL in desktop Sync.</string>
+	<!-- No activity could handle the HTTP URL. -->
+	<string name="custom_apps_no_browser">Couldn’t open a browser. You can copy the phone address instead.</string>
+	<!-- Shown above the usual SSH reconnect action after connection loss. -->
+	<string name="custom_apps_lost">App tunnels closed with SSH. Remote apps may still be running. Reconnect and choose an app to use it again.</string>
+	<!-- Interactive apps have no tunnel action. -->
+	<string name="custom_apps_interactive_hint">This entry requires an interactive terminal.</string>
+	<!-- A phone tunnel outlived its catalogue entry. -->
+	<string name="custom_apps_removed">This entry changed or is no longer visible. You can still close its tunnel.</string>
 	<!-- Button that brings user to the Port Forwards List. -->
 	<string name="console_menu_portforwards">"Port forwards"</string>
 	<!-- Button that brings user to the terminal resizing dialog where they can force a size. -->

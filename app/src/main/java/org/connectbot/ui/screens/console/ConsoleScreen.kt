@@ -706,6 +706,9 @@ private fun BoxScope.ConsoleAuthenticationOverlay(
                 color = foreground,
                 modifier = Modifier.padding(bottom = 16.dp),
             )
+            if (bridge.lostAppTunnels) {
+                Text(stringResource(R.string.custom_apps_lost), color = foreground, modifier = Modifier.padding(bottom = 12.dp))
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
@@ -1440,7 +1443,10 @@ fun ConsoleScreen(
 
         if (showCustomApps) {
             key(customApps.id) {
-                CustomAppsSheet(customApps) {
+                CustomAppsSheet(
+                    customApps,
+                    isCurrent = { currentBridge?.let { viewModel.customApps(it)?.value } === customApps && customAppsId == customApps.id },
+                ) {
                     customAppsId = null
                     restoreCustomAppsFocus = true
                 }
