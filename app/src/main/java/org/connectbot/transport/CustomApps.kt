@@ -50,7 +50,9 @@ internal class CustomAppsSource(val host: Host, val read: suspend () -> CustomAp
 
 // Only constants go into exec. Check search permission on parent directories so an
 // inaccessible Sync directory isn't reported as an unconfigured account.
+// Keep POSIX syntax inside a single argument even when the login shell is fish.
 internal val customAppsCommand = """
+    sh -c '
     base="${'$'}{XDG_CONFIG_HOME:-${'$'}HOME/.config}"
     dir="${'$'}base/NVIDIA/Sync/config"
     for parent in "${'$'}base" "${'$'}base/NVIDIA" "${'$'}base/NVIDIA/Sync" "${'$'}dir"; do
@@ -60,6 +62,7 @@ internal val customAppsCommand = """
     [ -e "${'$'}file" ] || exit 40
     [ -f "${'$'}file" ] && [ -r "${'$'}file" ] || exit 41
     head -c ${SyncCustomAppsReader.MAX_BYTES + 1} < "${'$'}file"
+    '
 """.trimIndent()
 
 internal suspend fun SshClient.readCustomApps(): CustomAppsResult = try {

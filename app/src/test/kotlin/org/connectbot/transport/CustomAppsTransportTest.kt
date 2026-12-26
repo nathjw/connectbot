@@ -31,7 +31,9 @@ import org.connectbot.transport.CustomAppsResult.Problem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verify
@@ -47,6 +49,39 @@ class CustomAppsTransportTest {
     private val client = mock(SshClient::class.java)
     private val session = mock(SshSession::class.java)
     private val sample = requireNotNull(javaClass.getResource("/sync/custom-0.162.0-9.json")).readText()
+
+    @get:Rule
+    val files = TemporaryFolder()
+
+    @Test
+    fun commandUsesQuotedShScriptWithRemoteXdgOrHome() {
+        val home = files.newFolder("account home")
+        val xdg = files.newFolder("owner's config with spaces")
+        val relative = "NVIDIA/Sync/config/custom.json"
+        home.resolve(".config/$relative").apply {
+            parentFile!!.mkdirs()
+            writeText(sample)
+        }
+        xdg.resolve(relative).apply {
+            parentFile!!.mkdirs()
+            writeText("[]")
+        }
+
+        // Parse the exec request as the login shell would, then execute its exact argv.
+        val command = """set -- $customAppsCommand
+            |[ "${'$'}#" = 3 ] && [ "${'$'}1" = sh ] && [ "${'$'}2" = -c ] || exit 1
+            |exec "${'$'}@"
+        """.trimMargin()
+        for (base in listOf(null, "", xdg.absolutePath)) {
+            val builder = ProcessBuilder("sh", "-c", command)
+            builder.environment()["HOME"] = home.absolutePath
+            if (base == null) builder.environment().remove("XDG_CONFIG_HOME") else builder.environment()["XDG_CONFIG_HOME"] = base
+            val process = builder.start()
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            assertEquals(0, process.waitFor())
+            assertEquals(if (base.isNullOrEmpty()) sample else "[]", output)
+        }
+    }
 
     private suspend fun prepare(stdout: Channel<ByteArray>, status: Long = 0L) {
         `when`(client.openSession()).thenReturn(session)
