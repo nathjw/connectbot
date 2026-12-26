@@ -54,6 +54,7 @@ import org.junit.runner.RunWith
 import org.mockito.Mockito.RETURNS_DEEP_STUBS
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.mockConstruction
+import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.robolectric.RobolectricTestRunner
@@ -209,14 +210,15 @@ class TerminalBridgePortForwardTest {
         val client = mock(SshClient::class.java)
         val catalogue = mock(SshSession::class.java)
         val json = requireNotNull(javaClass.getResource("/sync/custom-0.162.0-9.json")).readText().replace("8080", "8123")
-        `when`(client.openSession()).thenReturn(catalogue, null)
+        // Discovery, an unavailable ownership probe, then both definition rechecks.
+        `when`(client.openSession()).thenReturn(catalogue, null, catalogue, catalogue)
         `when`(catalogue.requestExec(customAppsCommand)).thenReturn(true)
-        `when`(catalogue.stdout).thenReturn(
+        `when`(catalogue.stdout).thenAnswer {
             Channel<ByteArray>(1).apply {
                 trySend(json.encodeToByteArray())
                 close()
-            },
-        )
+            }
+        }
         `when`(catalogue.stderr).thenReturn(Channel<ByteArray>().apply { close() })
         `when`(catalogue.exitInfo).thenReturn(CompletableDeferred(SessionExit.Status(0)))
         val factory = mock(TransportFactory::class.java)
@@ -237,6 +239,7 @@ class TerminalBridgePortForwardTest {
             io.scheduler.runCurrent()
             main.scheduler.runCurrent()
             io.scheduler.runCurrent()
+            verify(catalogue, times(3)).requestExec(customAppsCommand)
             verify(channel).close()
             val tunnel = requireNotNull(apps.connections.value[app])
             assertEquals(port, tunnel.port)
