@@ -30,6 +30,7 @@ import kotlinx.coroutines.test.setMain
 import org.connectbot.data.EntityIds
 import org.connectbot.data.entity.Host
 import org.connectbot.di.CoroutineDispatchers
+import org.connectbot.service.CustomAppsSession
 import org.connectbot.service.TerminalBridge
 import org.connectbot.service.TerminalManager
 import org.connectbot.terminal.ProgressState
@@ -79,6 +80,36 @@ class ConsoleViewModelTest {
     @After
     fun tearDown() {
         Dispatchers.resetMain()
+    }
+
+    @Test
+    fun customAppsFollowTheActiveBridgeAcrossRotationAndReplacement() = runTest {
+        val first = createMockBridge(UUID(0, 1), "first")
+        val second = createMockBridge(UUID(0, 2), "second")
+        val replacement = createMockBridge(first.host.id, "first")
+        val session = org.mockito.Mockito.mock(CustomAppsSession::class.java)
+        `when`(first.customApps).thenReturn(MutableStateFlow(session))
+        `when`(second.customApps).thenReturn(MutableStateFlow(null))
+        `when`(replacement.customApps).thenReturn(MutableStateFlow(null))
+        `when`(savedStateHandle.get<String>("hostId")).thenReturn(EntityIds.NONE.toString())
+        bridgesFlow.value = listOf(first, second)
+        repeat(2) {
+            val viewModel = ConsoleViewModel(savedStateHandle, dispatchers)
+            viewModel.setTerminalManager(terminalManager)
+            advanceUntilIdle()
+            assertEquals(session, viewModel.customApps(first)?.value)
+            viewModel.selectBridge(1)
+            assertNull(viewModel.customApps(first))
+            assertNull(viewModel.customApps(second)?.value)
+        }
+        val viewModel = ConsoleViewModel(savedStateHandle, dispatchers)
+        viewModel.setTerminalManager(terminalManager)
+        advanceUntilIdle()
+        bridgesFlow.value = listOf(replacement)
+        advanceUntilIdle()
+        assertNull(viewModel.customApps(first))
+        assertNull(viewModel.customApps(replacement)?.value)
+        org.mockito.Mockito.verifyNoInteractions(session)
     }
 
     @Test

@@ -722,6 +722,66 @@
 	<string name="console_menu_close">"Close"</string>
 	<!-- Button to paste from the clipboard to the terminal. -->
 	<string name="console_menu_paste">"Paste"</string>
+	<!-- Console overflow item, shortcut and sheet title for NVIDIA Sync. -->
+	<string name="custom_apps_title">Custom Apps</string>
+	<!-- TalkBack label for the button that rereads the remote catalogue. -->
+	<string name="custom_apps_refresh">Refresh apps</string>
+	<!-- TalkBack label for returning to the terminal. -->
+	<string name="custom_apps_close">Close Custom Apps</string>
+	<!-- Per-account switch for automatic discovery after SSH login. -->
+	<string name="custom_apps_load">Load on connect</string>
+	<!-- Explains the scope of the switch below the account name. -->
+	<string name="custom_apps_scope">Only for this account and host on this device</string>
+	<!-- Shown instead of the switch for temporary connections. -->
+	<string name="custom_apps_temporary">Save this host to load apps on connect.</string>
+	<!-- Announced while reading the catalogue over SSH. -->
+	<string name="custom_apps_loading">Reading NVIDIA Sync settings…</string>
+	<!-- The remote catalogue is a valid empty array. -->
+	<string name="custom_apps_empty">No apps yet</string>
+	<!-- No remote catalogue file exists for the connected account. -->
+	<string name="custom_apps_absent">No NVIDIA Sync catalogue found</string>
+	<!-- Desktop setup instructions when apps are absent. -->
+	<string name="custom_apps_setup">Add a Custom App for this account in NVIDIA Sync on your desktop, then refresh.</string>
+	<!-- All apps are hidden in desktop Sync. -->
+	<string name="custom_apps_hidden">All apps are hidden</string>
+	<!-- How to reveal entries when all apps are hidden. -->
+	<string name="custom_apps_show">Show an app in NVIDIA Sync on your desktop, then refresh.</string>
+	<!-- The remote account cannot read its catalogue file. -->
+	<string name="custom_apps_denied">Access denied</string>
+	<!-- Recovery hint for catalogue file permissions. -->
+	<string name="custom_apps_permissions">This account can’t read the Sync catalogue. Check file permissions and try again.</string>
+	<!-- The catalogue failed JSON or metadata validation. -->
+	<string name="custom_apps_malformed">Invalid Sync catalogue</string>
+	<!-- The catalogue uses an unsupported format. -->
+	<string name="custom_apps_unsupported">Unsupported catalogue format</string>
+	<!-- The remote catalogue exceeds a reader limit. -->
+	<string name="custom_apps_large">Catalogue too large</string>
+	<!-- Maximum catalogue size and number of entries. -->
+	<string name="custom_apps_limits">Use at most 1 MiB and 1,024 entries.</string>
+	<!-- Recovery hint for invalid or unsupported metadata. -->
+	<string name="custom_apps_check">Check the Custom Apps configuration in desktop NVIDIA Sync, then refresh.</string>
+	<!-- SSH refused a separate channel or read request. -->
+	<string name="custom_apps_rejected">SSH refused the catalogue request</string>
+	<!-- The catalogue channel exceeded the read timeout. -->
+	<string name="custom_apps_timeout">Catalogue request timed out</string>
+	<!-- A catalogue channel failed independently of the SSH terminal. -->
+	<string name="custom_apps_failed">Couldn’t read Custom Apps</string>
+	<!-- Button for retrying a failed catalogue request. -->
+	<string name="custom_apps_retry">Try again</string>
+	<!-- Configured port number, with no thousands separators. -->
+	<string name="custom_apps_port">Port %1$s</string>
+	<!-- Badge for an entry configured to use a terminal. -->
+	<string name="custom_apps_interactive">Interactive</string>
+	<!-- TalkBack action label for a catalogue row. -->
+	<string name="custom_apps_details">View app details</string>
+	<!-- Heading for the app settings from desktop Sync. -->
+	<string name="custom_apps_launch">Launch settings</string>
+	<!-- Whether desktop Sync is configured to open this app automatically. -->
+	<string name="custom_apps_auto">Auto-open</string>
+	<!-- Path portion of the configured localhost URL. -->
+	<string name="custom_apps_path">Path</string>
+	<!-- Capability limits in app details. -->
+	<string name="custom_apps_read_only">Read-only. ConnectBot can’t launch or open this app, verify a script is installed, or check whether a service is running.</string>
 	<!-- Button that brings user to the Port Forwards List. -->
 	<string name="console_menu_portforwards">"Port forwards"</string>
 	<!-- Button that brings user to the terminal resizing dialog where they can force a size. -->
