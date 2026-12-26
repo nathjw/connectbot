@@ -198,6 +198,10 @@ class ConsoleViewModelTest {
     fun loadBridges_WhenRequestedHostIsOpening_KeepsLoadingUntilItAppears() = runTest {
         val mockBridge1 = createMockBridge(UUID(0, 1), "host1")
         val mockBridge2 = createMockBridge(UUID(0, 2), "host2")
+        val firstApps = org.mockito.Mockito.mock(CustomAppsSession::class.java)
+        val requestedApps = org.mockito.Mockito.mock(CustomAppsSession::class.java)
+        `when`(mockBridge1.customApps).thenReturn(MutableStateFlow(firstApps))
+        `when`(mockBridge2.customApps).thenReturn(MutableStateFlow(requestedApps))
         bridgesFlow.value = listOf(mockBridge1)
         whenever(savedStateHandle.get<String>("hostId")).thenReturn(UUID(0, 2).toString())
         whenever(terminalManager.openConnectionForHostId(UUID(0, 2))).thenReturn(mockBridge2)
@@ -208,6 +212,8 @@ class ConsoleViewModelTest {
         advanceUntilIdle()
 
         assertTrue("Should keep showing loading until the requested bridge is active", viewModel.uiState.value.isLoading)
+        assertNull(viewModel.customApps(mockBridge1))
+        assertNull(viewModel.customApps(mockBridge2))
         verify(terminalManager).openConnectionForHostId(UUID(0, 2))
 
         bridgesFlow.value = listOf(mockBridge1, mockBridge2)
@@ -215,6 +221,9 @@ class ConsoleViewModelTest {
 
         val state = viewModel.uiState.value
         assertFalse("Should stop loading once the requested bridge appears", state.isLoading)
+        assertNull(viewModel.customApps(mockBridge1))
+        assertEquals(requestedApps, viewModel.customApps(mockBridge2)?.value)
+        org.mockito.Mockito.verifyNoInteractions(firstApps, requestedApps)
         assertEquals("Requested bridge should become active when it appears", UUID(0, 2), state.bridges[state.currentBridgeIndex].host.id)
     }
 

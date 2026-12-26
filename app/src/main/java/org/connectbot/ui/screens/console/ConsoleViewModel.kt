@@ -78,10 +78,10 @@ class ConsoleViewModel @Inject constructor(
         return bridge.saveFontSize(profile, size)
     }
 
-    internal fun customApps(bridge: TerminalBridge) = bridge.customApps.takeIf {
+    internal fun customApps(bridge: TerminalBridge) = bridge.takeIf {
         val state = _uiState.value
-        state.bridges.getOrNull(state.currentBridgeIndex) === bridge
-    }
+        !state.isLoading && state.bridges.getOrNull(state.currentBridgeIndex) === bridge
+    }?.customApps
 
     fun connectionDetails(): ConnectionDetails? {
         val state = _uiState.value
