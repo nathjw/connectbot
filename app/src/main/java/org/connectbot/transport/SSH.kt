@@ -978,7 +978,17 @@ open class SSH : AbsTransport {
             managedPorts = { ports -> if (current()) destination.managedPorts(ports) else emptySet() },
             bind = { port, alternate -> if (current()) bindApp(destination, account, port, alternate) else null },
         )
-        return CustomAppsSource(account, tunnels) {
+        val processes = if (SYNC_HELPER_0162 !in verifiedSyncHelpers || useAuthAgent != HostConstants.AUTHAGENT_NO) {
+            null
+        } else {
+            SshManagedApps { command ->
+                if (!current()) return@SshManagedApps null
+                destination.readMetadata(command, 8000L, 256, failure = { null }) { status, bytes ->
+                    if (current() && status == 0L) bytes.toString("UTF-8").trimEnd() else null
+                }
+            }
+        }
+        return CustomAppsSource(account, tunnels, processes) {
             if (!current()) return@CustomAppsSource CustomAppsResult.Problem.FAILED
             val result = destination.readCustomApps()
             if (current()) result else CustomAppsResult.Problem.FAILED

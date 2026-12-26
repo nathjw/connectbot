@@ -23,6 +23,7 @@ import java.io.IOException
 import java.io.StringReader
 import java.net.URI
 import java.net.URISyntaxException
+import java.security.MessageDigest
 
 /** Metadata only. A catalogue entry does not prove a script is installed or running. */
 internal data class SyncCustomApp(
@@ -33,6 +34,7 @@ internal data class SyncCustomApp(
     val autoOpen: Boolean,
     val interactive: Boolean,
     val path: String,
+    val scriptDigest: String? = null,
 )
 
 internal sealed interface SyncCustomApps {
@@ -92,6 +94,7 @@ internal object SyncCustomAppsReader {
         var autoOpen: Boolean? = null
         var interactive: Boolean? = null
         var url = ""
+        var scriptDigest: String? = null
         beginObject()
         while (hasNext()) {
             val field = nextName()
@@ -115,7 +118,13 @@ internal object SyncCustomAppsReader {
 
                 "url" -> url = stringField()
 
-                // In particular, never retain scriptContent.
+                // Compare deployment bytes without retaining a script or interpolating it into exec.
+                "scriptContent" -> if (peek() == JsonToken.STRING) {
+                    scriptDigest = nextString().takeIf { it.isNotBlank() }?.encodeToByteArray()?.sha256()
+                } else {
+                    skipValue()
+                }
+
                 else -> skipValue()
             }
         }
@@ -128,6 +137,7 @@ internal object SyncCustomAppsReader {
             autoOpen = requireNotNull(autoOpen),
             interactive = requireNotNull(interactive),
             path = localPath(url, port),
+            scriptDigest = scriptDigest,
         )
     }
 
@@ -147,3 +157,5 @@ internal object SyncCustomAppsReader {
         return uri.rawPath.ifEmpty { "/" }
     }
 }
+
+internal fun ByteArray.sha256(): String = MessageDigest.getInstance("SHA-256").digest(this).toHexString()
