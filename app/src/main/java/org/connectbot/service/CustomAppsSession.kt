@@ -17,28 +17,40 @@
 
 package org.connectbot.service
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
 import androidx.core.content.edit
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.connectbot.data.EntityIds
+import org.connectbot.data.SyncCustomApp
 import org.connectbot.di.CoroutineDispatchers
+import org.connectbot.transport.AppTunnel
 import org.connectbot.transport.CustomAppsResult
 import org.connectbot.transport.CustomAppsSource
+import org.connectbot.transport.browser
+import org.connectbot.transport.phoneAddress
 import java.util.UUID
 
 /** One authenticated transport. Only the opt-in survives disconnect or replacement. */
 internal class CustomAppsSession(
-    context: Context,
+    private val context: Context,
     private val source: CustomAppsSource,
     parent: CoroutineScope,
-    dispatchers: CoroutineDispatchers,
+    private val dispatchers: CoroutineDispatchers,
 ) {
     val id = UUID.randomUUID().toString()
     private val lifetime = SupervisorJob(parent.coroutineContext[Job])
@@ -56,6 +68,11 @@ internal class CustomAppsSession(
     private val _result = MutableStateFlow<CustomAppsResult?>(null)
     val result = _result.asStateFlow()
     private var readJob: Job? = null
+    private val _connections = MutableStateFlow<Map<SyncCustomApp, AppTunnel>>(emptyMap())
+    val connections = _connections.asStateFlow()
+    private val _pending = MutableStateFlow<SyncCustomApp?>(null)
+    val pending = _pending.asStateFlow()
+    private var action: Job? = null
 
     init {
         if (saved) {
@@ -85,13 +102,116 @@ internal class CustomAppsSession(
 
     @Synchronized
     fun refresh() {
-        if (!lifetime.isActive || readJob?.isActive == true) return
+        if (!lifetime.isActive || readJob?.isActive == true || action?.isCompleted == false) return
         _result.value = null
         readJob = scope.launch {
-            val result = source.read()
+            val catalogue = source.read()
+            val result = if (catalogue is CustomAppsResult.Visible && source.tunnels != null) {
+                val ports = catalogue.apps.filterNot { it.interactive }.map { it.port }
+                catalogue.copy(managed = source.tunnels.managedPorts(ports))
+            } else {
+                catalogue
+            }
             synchronized(this@CustomAppsSession) {
                 if (lifetime.isActive) _result.value = result
             }
+        }
+    }
+
+    enum class Outcome { READY, REVIEW, UNAVAILABLE, FAILED, INVALID_PATH }
+
+    // This job belongs to the connection. The sheet cancels it on pause/dismissal.
+    // Only completed tunnels survive a detached UI. No launch event is replayed.
+    @Synchronized
+    fun connect(
+        app: SyncCustomApp,
+        confirmed: Boolean,
+        alternate: Boolean,
+        deliver: (Outcome) -> Unit,
+    ) {
+        val catalogue = result.value as? CustomAppsResult.Visible ?: return
+        val tunnels = source.tunnels ?: return
+        if (!lifetime.isActive || action?.isCompleted == false || app.interactive || app !in catalogue.apps) return
+        _pending.value = app
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            var provisional: AppTunnel? = null
+            try {
+                val outcome = try {
+                    withTimeoutOrNull(30_000L) {
+                        if (app.phoneAddress(app.port) == null) return@withTimeoutOrNull Outcome.INVALID_PATH
+                        if (!confirmed && (app.port !in catalogue.managed || app.port !in tunnels.managedPorts(listOf(app.port)))) {
+                            return@withTimeoutOrNull Outcome.REVIEW
+                        }
+                        val existing = connections.value[app]
+                        if (existing != null && !existing.active()) detach(app)
+                        val tunnel = connections.value[app] ?: tunnels.bind(app.port, alternate)?.also { provisional = it }
+                            ?: return@withTimeoutOrNull if (alternate) Outcome.FAILED else Outcome.UNAVAILABLE
+                        currentCoroutineContext().ensureActive()
+                        if (!tunnel.active()) return@withTimeoutOrNull Outcome.FAILED
+                        val address = app.phoneAddress(tunnel.port) ?: return@withTimeoutOrNull Outcome.INVALID_PATH
+                        if (!tunnel.ready(address.takeIf { app.browser }) || !tunnel.active()) return@withTimeoutOrNull Outcome.FAILED
+                        Outcome.READY
+                    } ?: Outcome.FAILED
+                } catch (_: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    Outcome.FAILED
+                }
+                withContext(dispatchers.main) {
+                    val response = synchronized(this@CustomAppsSession) {
+                        if (!lifetime.isActive || action?.isCancelled == true) return@withContext
+                        if (outcome == Outcome.REVIEW) _result.value = catalogue.copy(managed = catalogue.managed - app.port)
+                        if (outcome == Outcome.READY) {
+                            val tunnel = provisional ?: connections.value[app]
+                            if (tunnel == null || !tunnel.active()) return@synchronized Outcome.FAILED
+                            _connections.value = connections.value + (app to tunnel)
+                            provisional = null
+                        }
+                        outcome
+                    }
+                    deliver(response)
+                }
+            } finally {
+                provisional?.let { stop(it) }
+            }
+        }
+        action = job
+        job.invokeOnCompletion {
+            synchronized(this) {
+                if (action === job) _pending.value = null
+            }
+        }
+        job.start()
+    }
+
+    fun copyAddress(app: SyncCustomApp, label: String) {
+        val tunnel = connections.value[app] ?: return
+        scope.launch {
+            val address = app.phoneAddress(tunnel.port) ?: return@launch
+            if (tunnel.active()) {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText(label, address))
+            }
+        }
+    }
+
+    @Synchronized
+    fun cancel() {
+        action?.cancel()
+    }
+
+    @Synchronized
+    fun detach(app: SyncCustomApp) {
+        val tunnel = connections.value[app] ?: return
+        _connections.value = connections.value - app
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { stop(tunnel) }
+    }
+
+    private suspend fun stop(tunnel: AppTunnel) = withContext(NonCancellable + dispatchers.io) {
+        // SSH shutdown can win the race and already have stopped this listener.
+        try {
+            tunnel.stop()
+        } catch (_: Exception) {
+            // No further action is possible once the forwarder is detached.
         }
     }
 
@@ -99,5 +219,7 @@ internal class CustomAppsSession(
     fun close() {
         lifetime.cancel()
         _result.value = null
+        _pending.value = null
+        connections.value.keys.forEach(::detach)
     }
 }

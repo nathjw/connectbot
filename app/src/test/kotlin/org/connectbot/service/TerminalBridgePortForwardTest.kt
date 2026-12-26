@@ -19,6 +19,7 @@ package org.connectbot.service
 
 import android.app.Application
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
@@ -31,8 +32,11 @@ import org.connectbot.data.entity.PortForward
 import org.connectbot.data.entity.Profile
 import org.connectbot.di.CoroutineDispatchers
 import org.connectbot.sshlib.PortForwarder
+import org.connectbot.sshlib.SessionExit
 import org.connectbot.sshlib.SshClient
 import org.connectbot.sshlib.SshSession
+import org.connectbot.sshlib.transport.Transport
+import org.connectbot.sshlib.transport.TransportFactory
 import org.connectbot.terminal.TerminalDimensions
 import org.connectbot.transport.CustomAppsResult
 import org.connectbot.transport.Local
@@ -56,6 +60,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 
 @RunWith(RobolectricTestRunner::class)
@@ -199,6 +204,56 @@ class TerminalBridgePortForwardTest {
     }
 
     @Test
+    fun appTunnelIsPrivateAndDisconnectReleasesTheBoundSocket() = runTest(io) {
+        val bridge = createBridge()
+        val client = mock(SshClient::class.java)
+        val catalogue = mock(SshSession::class.java)
+        val json = requireNotNull(javaClass.getResource("/sync/custom-0.162.0-9.json")).readText().replace("8080", "8123")
+        `when`(client.openSession()).thenReturn(catalogue, null)
+        `when`(catalogue.requestExec(customAppsCommand)).thenReturn(true)
+        `when`(catalogue.stdout).thenReturn(
+            Channel<ByteArray>(1).apply {
+                trySend(json.encodeToByteArray())
+                close()
+            },
+        )
+        `when`(catalogue.stderr).thenReturn(Channel<ByteArray>().apply { close() })
+        `when`(catalogue.exitInfo).thenReturn(CompletableDeferred(SessionExit.Status(0)))
+        val factory = mock(TransportFactory::class.java)
+        val channel = mock(Transport::class.java)
+        `when`(client.openDirectTcpipTransport("127.0.0.1", 8123)).thenReturn(factory)
+        `when`(factory.create()).thenReturn(channel)
+        attachSsh(bridge, client)
+        val apps = requireNotNull(bridge.customApps.value)
+        apps.open()
+        io.scheduler.runCurrent()
+        val app = (apps.result.value as CustomAppsResult.Visible).apps.single()
+        val loopback = InetAddress.getByName("127.0.0.1")
+        ServerSocket(0, 1, loopback).use { socket ->
+            val port = socket.localPort
+            `when`(client.localPortForward(InetSocketAddress(loopback, 0), "127.0.0.1", 8123)).thenReturn(StoppingForwarder(socket))
+            val tunnels = requireNotNull((bridge.transport as SSH).customAppsSource()?.tunnels)
+            apps.connect(app, confirmed = true, alternate = true) { assertEquals(CustomAppsSession.Outcome.READY, it) }
+            io.scheduler.runCurrent()
+            main.scheduler.runCurrent()
+            io.scheduler.runCurrent()
+            verify(channel).close()
+            val tunnel = requireNotNull(apps.connections.value[app])
+            assertEquals(port, tunnel.port)
+            assertTrue(bridge.portForwards.isEmpty())
+            bridge.dispatchDisconnect(DisconnectReason.IO_ERROR)
+            io.scheduler.advanceUntilIdle()
+            assertTrue(bridge.lostAppTunnels)
+            assertFalse(tunnel.active())
+            assertTrue(apps.connections.value.isEmpty())
+            assertNull(bridge.customApps.value)
+            assertNull(tunnels.bind(8123, true))
+            ServerSocket(port, 1, loopback).use { assertTrue(it.isBound) }
+        }
+        bridge.cleanup()
+    }
+
+    @Test
     fun customAppsDisconnectCancelsRetry() = runTest(io) {
         checkCustomAppsCancellation { it.dispatchDisconnect(DisconnectReason.USER_REQUESTED) }
     }
@@ -213,24 +268,11 @@ class TerminalBridgePortForwardTest {
         val shell = mock(SshSession::class.java)
         val client = mock(SshClient::class.java)
         val extra = mock(SshSession::class.java)
-        `when`(shell.stdout).thenReturn(Channel())
-        `when`(shell.stderr).thenReturn(Channel())
         `when`(extra.stdout).thenReturn(Channel())
         `when`(extra.stderr).thenReturn(Channel())
         `when`(client.openSession()).thenReturn(null, extra)
         `when`(extra.requestExec(customAppsCommand)).thenReturn(true)
-        val ssh = SSH()
-        ssh.host = bridge.host.copy(username = "prompted", hostname = "destination")
-        ssh.setBridge(bridge)
-        for ((name, value) in mapOf("client" to client, "session" to shell, "sessionOpen" to true, "authenticated" to true)) {
-            SSH::class.java.getDeclaredField(name).apply {
-                isAccessible = true
-                set(ssh, value)
-            }
-        }
-        bridge.transport = ssh
-        `when`(bridge.manager.connectivityMonitor.getCurrentNetworkInfo()).thenReturn(null)
-        bridge.onConnected()
+        attachSsh(bridge, client, shell)
         val apps = checkNotNull(bridge.customApps.value)
         assertEquals("prompted@destination", apps.destination)
         apps.open()
@@ -248,6 +290,23 @@ class TerminalBridgePortForwardTest {
         verify(extra).close()
         assertNull(bridge.customApps.value)
         bridge.cleanup()
+    }
+
+    private fun attachSsh(bridge: TerminalBridge, client: SshClient, shell: SshSession = mock(SshSession::class.java)) {
+        `when`(shell.stdout).thenReturn(Channel())
+        `when`(shell.stderr).thenReturn(Channel())
+        val ssh = SSH()
+        ssh.host = bridge.host.copy(username = "prompted", hostname = "destination")
+        ssh.setBridge(bridge)
+        for ((name, value) in mapOf("client" to client, "session" to shell, "sessionOpen" to true, "authenticated" to true)) {
+            SSH::class.java.getDeclaredField(name).apply {
+                isAccessible = true
+                set(ssh, value)
+            }
+        }
+        bridge.transport = ssh
+        `when`(bridge.manager.connectivityMonitor.getCurrentNetworkInfo()).thenReturn(null)
+        bridge.onConnected()
     }
 
     private fun createBridge(): TerminalBridge {
