@@ -13,7 +13,6 @@ plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
-    alias(libs.plugins.app.versioning)
     alias(libs.plugins.easylauncher)
     alias(libs.plugins.spotless)
     alias(libs.plugins.hilt.android)
@@ -24,58 +23,7 @@ plugins {
 val moshReleaseTag = extensions.getByType<MoshArtifactsExtension>().releaseTag.get()
 val prepareOssMoshArtifacts = tasks.named<PrepareMoshArtifacts>("prepareOssMoshArtifacts")
 
-appVersioning {
-    tagFilter.set("v1.12.*")
-    overrideVersionCode { gitTag, _, _ ->
-        AndroidVersions.code(gitTag.rawTagName, gitTag.commitsSinceLatestTag)
-    }
-    overrideVersionName { gitTag, _, _ ->
-        if (gitTag.commitsSinceLatestTag != 0) {
-            "git-${gitTag.rawTagName}-${gitTag.commitsSinceLatestTag}"
-        } else {
-            gitTag.rawTagName
-        }
-    }
-}
-
-val checkAppVersioning = tasks.register("checkAppVersioning") {
-    group = "verification"
-    description = "Verify Android release and prerelease version allocation boundaries."
-    doLast {
-        val examples = listOf(
-            Triple("v1.11.1", 0, 11_101_000),
-            Triple("v1.11.2", 0, 11_102_000),
-            Triple("v1.11.49", 0, 11_149_000),
-            Triple("v1.11.49", 999, 11_149_999),
-            Triple("v1.12.0-alpha", 0, 11_150_000),
-            Triple("v1.12.0-alpha", 125, 11_150_125),
-            Triple("v1.12.0-alpha", 49_999, 11_199_999),
-            Triple("v1.12.0", 0, 11_200_000),
-            Triple("v1.12.0", 999, 11_200_999),
-            Triple("v1.12.1", 0, 11_201_000),
-        )
-        examples.forEach { (tag, commits, expected) ->
-            check(AndroidVersions.code(tag, commits) == expected) { "$tag + $commits must be $expected" }
-        }
-        val invalid = listOf(
-            "v1.11.50" to 0,
-            "v1.11.2" to 1_000,
-            "v1.12.0-alpha" to 50_000,
-            "v1.12.0-alpha" to -1,
-            "v1.12.0-alpha.2" to 0,
-            "v1.12.0-beta" to 0,
-            "v1.12.0-rc.1" to 0,
-            "v1.12.1-alpha" to 0,
-            "v1.0.0-alpha" to 0,
-            "v1.100.0" to 0,
-            "v210.0.0" to 0,
-        )
-        invalid.forEach { (tag, commits) ->
-            check(runCatching { AndroidVersions.code(tag, commits) }.isFailure) { "$tag + $commits must fail" }
-        }
-    }
-}
-tasks.named("check") { dependsOn(checkAppVersioning) }
+val releaseTag = providers.gradleProperty("releaseTag").orNull
 
 android {
     namespace = "org.connectbot"
@@ -83,7 +31,9 @@ android {
     dynamicFeatures += setOf(":mosh")
 
     defaultConfig {
-        applicationId = "org.connectbot"
+        applicationId = "org.nathjw.connectbot"
+        versionCode = releaseTag?.let(AndroidVersions::code) ?: 1
+        versionName = releaseTag ?: "dev"
 
         vectorDrawables.useSupportLibrary = true
 
@@ -92,7 +42,7 @@ android {
             debugSymbolLevel = "full"
         }
 
-        testApplicationId = "org.connectbot.tests"
+        testApplicationId = "org.nathjw.connectbot.tests"
         testInstrumentationRunner = "org.connectbot.HiltTestRunner"
 
         // The following argument makes the Android Test Orchestrator run its

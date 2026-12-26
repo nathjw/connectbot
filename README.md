@@ -1,4 +1,4 @@
-[![Build Status](https://github.com/connectbot/connectbot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/connectbot/connectbot/actions/workflows/ci.yml)
+[![Build Status](https://github.com/nathjw/connectbot/actions/workflows/pr-checks.yml/badge.svg?event=pull_request)](https://github.com/nathjw/connectbot/actions/workflows/pr-checks.yml)
 
 # ConnectBot
 
@@ -17,28 +17,13 @@ post-quantum SSH](https://connectbot.org/guides/post-quantum-ssh/).
 
 ## How to install
 
-For details on signing key rotation and how to check APK signatures for
-Google Play and GitHub releases, see [Verify your ConnectBot installation](https://connectbot.org/guides/verify-installation/).
+Download the signed OSS APK from [this fork’s GitHub releases](https://github.com/nathjw/connectbot/releases).
+Open the APK on Android to install or update it. The package is
+`org.nathjw.connectbot`, so it can coexist with upstream ConnectBot. It has its own
+settings and signing key. Each release also includes a SHA-256 checksum.
 
-### Google Play
-
-[![Get it on Google Play][2]][1]
-
-  [1]: https://play.google.com/store/apps/details?id=org.connectbot
-  [2]: https://developer.android.com/images/brand/en_generic_rgb_wo_60.png
-
-The easiest way to get ConnectBot is to [install it from Google Play][1].
-
-### Download a release
-
-ConnectBot can be downloaded from [releases](
-https://github.com/connectbot/connectbot/releases) on GitHub. There are
-two versions:
-
--  `google` &mdash; for a version that uses Google Play Services
-   to handle upgrading the cryptography provider
--  `oss` &mdash; includes the cryptography provider in the APK which
-   increases its size by a few megabytes.
+For upstream ConnectBot, see [Google Play](https://play.google.com/store/apps/details?id=org.connectbot)
+and the [upstream verification guide](https://connectbot.org/guides/verify-installation/).
 
 ## Architecture
 
@@ -65,7 +50,7 @@ directly from its project creation screen by importing from the GitHub URL.
 ### Command line
 
 To compile ConnectBot using `gradlew`, you must first specify where your
-Android SDK is via the `ANDROID_SDK_HOME` environment variable. Then
+Android SDK is via the `ANDROID_HOME` environment variable. Then
 you can invoke the Gradle wrapper to build:
 
 ```sh
@@ -74,23 +59,31 @@ you can invoke the Gradle wrapper to build:
 
 ### Continuous integration
 
-ConnectBot uses [GitHub Actions](https://github.com/connectbot/connectbot/actions)
-for continuous integration. The workflow is defined in
-`.github/workflows/ci.yml`.
-
-#### Running workflows locally with `act`
-
-In general, simply running `./gradlew build` should cover all the
-checks run in the GitHub Actions continuous integration workflow, but you can
-run GitHub Actions workflows locally using [`nektos/act`](https://github.com/nektos/act).
-This requires Docker to be installed and running.
-
-To run the main CI workflow (`ci.yml`):
+[PR checks](.github/workflows/pr-checks.yml) runs the required Android build on each pull request.
+To run the same checks locally with JDK 17 and the Android SDK, use
 
 ```sh
-act -W .github/workflows/ci.yml
+./gradlew -p build-logic check
+./gradlew spotlessCheck :ctap2:check :ctap2-android:lintDebug :ctap2-android:testDebugUnitTest \
+  :app:lintOssDebug :app:testOssDebugUnitTest :app:assembleOssDebug
 ```
 
-## Sponsors
+### Publishing an APK
 
-<a href="https://blacksmith.sh/"><img src=".github/blacksmith-powered-wob.png" alt="CI powered by Blacksmith" width="400"></a>
+Run [Release Android APK](.github/workflows/releases.yml) on `main` with a new
+tag such as `v1.2.3` or `v1.2.4-rc.1`. Pushing a matching tag for a commit
+on `main` also starts the workflow. Use increasing versions for Android updates.
+Major versions run from 0 to 209, minor and patch from 0 to 99, and RC numbers
+from 1 to 998. A stable release sorts after all RCs of its version.
+
+The build tests the selected commit and creates one unsigned OSS APK. A separate
+job signs it and checks its certificate, application ID and version before
+publishing the APK and checksum from a draft. RCs are marked as prereleases.
+The last job downloads the assets and verifies the checksum and immutable release.
+
+Keep `main` and `v*` protected. Restrict the GitHub `release` environment to
+that branch and those tags, and enable immutable releases. Configure two
+environment secrets, `ANDROID_KEYSTORE_BASE64` (base64-encoded PKCS12 keystore,
+alias `connectbot`) and `ANDROID_KEYSTORE_PASSWORD` (same key and store password).
+Back up the key and password privately. Losing them prevents in-place updates.
+PR builds have read-only permissions and no release credentials.
