@@ -61,6 +61,15 @@ allprojects {
     repositories {
         mavenLocal()
         google()
+        // Fresh GitHub runners can hit Maven Central's rate limit staging over 1 GiB of test SDKs.
+        if (providers.environmentVariable("GITHUB_ACTIONS").orNull == "true") {
+            maven("https://maven-central.storage-download.googleapis.com/maven2/") {
+                content {
+                    includeModule("org.robolectric", "android-all-instrumented")
+                    includeModule("org.robolectric", "nativeruntime-dist-compat")
+                }
+            }
+        }
         mavenCentral()
     }
 }
