@@ -74,6 +74,7 @@ import org.connectbot.terminal.TerminalEmulator
 import org.connectbot.terminal.TerminalEmulatorFactory
 import org.connectbot.terminal.UrlScanScope
 import org.connectbot.transport.AbsTransport
+import org.connectbot.transport.SSH
 import org.connectbot.transport.TransportFactory
 import org.connectbot.util.HostConstants
 import org.connectbot.util.PreferenceConstants
@@ -367,6 +368,20 @@ class TerminalBridge {
 
     /* package */
     @Volatile var transport: AbsTransport? = null
+        set(value) {
+            synchronized(this) {
+                if (field !== value) clearCustomApps()
+                field = value
+            }
+        }
+
+    private val _customApps = MutableStateFlow<CustomAppsSession?>(null)
+    internal val customApps = _customApps.asStateFlow()
+
+    private fun clearCustomApps() {
+        _customApps.value?.close()
+        _customApps.value = null
+    }
 
     val defaultPaint: Paint
 
@@ -1082,6 +1097,14 @@ class TerminalBridge {
     }
 
     fun onConnected() {
+        synchronized(this) {
+            // A relay restart on this transport must not trigger a second automatic read.
+            if ((!disconnected || connecting) && _customApps.value == null) {
+                (transport as? SSH)?.customAppsSource()?.let { source ->
+                    _customApps.value = CustomAppsSession(manager, source, scope, dispatchers)
+                }
+            }
+        }
         disconnected = false
         connecting = false
         transportFailure = null
@@ -1180,6 +1203,7 @@ class TerminalBridge {
             if (disconnected && reason != DisconnectReason.USER_REQUESTED) return
 
             endNetworkGracePeriod(expectedGraceJob)
+            clearCustomApps()
             disconnected = true
             connecting = false
             if (disconnectReason == DisconnectReason.UNKNOWN) {
@@ -1381,7 +1405,10 @@ class TerminalBridge {
     fun cleanup() {
         invalidateConfiguredInput()
         cancelAutomation()
-        synchronized(this) { endNetworkGracePeriod() }
+        synchronized(this) {
+            endNetworkGracePeriod()
+            clearCustomApps()
+        }
 
         profileObservationJob?.cancel()
         configuredInputs.close()

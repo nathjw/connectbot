@@ -21,6 +21,7 @@ import android.app.Application
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -30,12 +31,19 @@ import org.connectbot.data.entity.PortForward
 import org.connectbot.data.entity.Profile
 import org.connectbot.di.CoroutineDispatchers
 import org.connectbot.sshlib.PortForwarder
+import org.connectbot.sshlib.SshClient
+import org.connectbot.sshlib.SshSession
 import org.connectbot.terminal.TerminalDimensions
+import org.connectbot.transport.CustomAppsResult
+import org.connectbot.transport.Local
 import org.connectbot.transport.SSH
+import org.connectbot.transport.Telnet
+import org.connectbot.transport.customAppsCommand
 import org.connectbot.util.HostConstants
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -176,6 +184,70 @@ class TerminalBridgePortForwardTest {
             assertTrue("Unexpected result $result", result.exceptionOrNull() is IOException)
         }
         assertEquals(1, writes)
+    }
+
+    @Test
+    fun customAppsAreAbsentOnNonSshTerminals() {
+        for (transport in listOf(mock(Local::class.java), mock(Telnet::class.java))) {
+            val bridge = createBridge()
+            bridge.transport = transport
+            `when`(transport.isSessionOpen()).thenReturn(true)
+            bridge.onConnected()
+            assertNull(bridge.customApps.value)
+            bridge.cleanup()
+        }
+    }
+
+    @Test
+    fun customAppsDisconnectCancelsRetry() = runTest(io) {
+        checkCustomAppsCancellation { it.dispatchDisconnect(DisconnectReason.USER_REQUESTED) }
+    }
+
+    @Test
+    fun customAppsTransportReplacementCancelsRetry() = runTest(io) {
+        checkCustomAppsCancellation { it.transport = SSH() }
+    }
+
+    private suspend fun checkCustomAppsCancellation(endSession: (TerminalBridge) -> Unit) {
+        val bridge = createBridge()
+        val shell = mock(SshSession::class.java)
+        val client = mock(SshClient::class.java)
+        val extra = mock(SshSession::class.java)
+        `when`(shell.stdout).thenReturn(Channel())
+        `when`(shell.stderr).thenReturn(Channel())
+        `when`(extra.stdout).thenReturn(Channel())
+        `when`(extra.stderr).thenReturn(Channel())
+        `when`(client.openSession()).thenReturn(null, extra)
+        `when`(extra.requestExec(customAppsCommand)).thenReturn(true)
+        val ssh = SSH()
+        ssh.host = bridge.host.copy(username = "prompted", hostname = "destination")
+        ssh.setBridge(bridge)
+        for ((name, value) in mapOf("client" to client, "session" to shell, "sessionOpen" to true, "authenticated" to true)) {
+            SSH::class.java.getDeclaredField(name).apply {
+                isAccessible = true
+                set(ssh, value)
+            }
+        }
+        bridge.transport = ssh
+        `when`(bridge.manager.connectivityMonitor.getCurrentNetworkInfo()).thenReturn(null)
+        bridge.onConnected()
+        val apps = checkNotNull(bridge.customApps.value)
+        assertEquals("prompted@destination", apps.destination)
+        apps.open()
+        io.scheduler.runCurrent()
+        assertEquals(CustomAppsResult.Problem.REJECTED, apps.result.value)
+        assertTrue(bridge.isSessionOpen)
+        assertFalse(bridge.isDisconnected)
+        apps.refresh()
+        io.scheduler.runCurrent()
+        verify(extra).requestExec(customAppsCommand)
+        bridge.onConnected()
+        assertEquals(apps, bridge.customApps.value)
+        endSession(bridge)
+        io.scheduler.runCurrent()
+        verify(extra).close()
+        assertNull(bridge.customApps.value)
+        bridge.cleanup()
     }
 
     private fun createBridge(): TerminalBridge {

@@ -25,9 +25,12 @@ import android.content.pm.ActivityInfo.SCREEN_ORIENTATION_BEHIND
 import android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
 import android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
 import android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import androidx.activity.ComponentDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
@@ -38,10 +41,16 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.SoftwareKeyboardController
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -49,7 +58,10 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -69,7 +81,12 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import org.connectbot.data.EntityIds
+import org.connectbot.data.SyncCustomApp
+import org.connectbot.data.SyncCustomApps
+import org.connectbot.data.SyncCustomAppsReader
 import org.connectbot.data.entity.Host
 import org.connectbot.data.keyboard.KeyboardItem
 import org.connectbot.data.keyboard.KeyboardLayout
@@ -77,7 +94,9 @@ import org.connectbot.data.keyboard.KeyboardRepository
 import org.connectbot.data.keyboard.VolumeButton
 import org.connectbot.data.keyboard.VolumeKeyAction
 import org.connectbot.data.migration.migrateVolumeKeys
+import org.connectbot.di.CoroutineDispatchers
 import org.connectbot.fido2.Fido2Manager
+import org.connectbot.service.CustomAppsSession
 import org.connectbot.service.DisconnectReason
 import org.connectbot.service.ModifierLevel
 import org.connectbot.service.ModifierState
@@ -92,12 +111,15 @@ import org.connectbot.terminal.ProgressState
 import org.connectbot.terminal.TerminalDimensions
 import org.connectbot.terminal.TerminalEmulator
 import org.connectbot.terminal.TerminalEmulatorFactory
+import org.connectbot.transport.CustomAppsResult
+import org.connectbot.transport.CustomAppsSource
 import org.connectbot.ui.LocalTerminalManager
 import org.connectbot.ui.navigation.navigateToConsole
 import org.connectbot.ui.navigation.safePopBackStack
 import org.connectbot.ui.screens.console.ConsoleScreen
 import org.connectbot.ui.screens.console.ConsoleUiState
 import org.connectbot.ui.screens.console.ConsoleViewModel
+import org.connectbot.ui.screens.console.CustomAppsSheet
 import org.connectbot.ui.screens.console.FontSizeNotice
 import org.connectbot.ui.screens.console.SessionPickerDialog
 import org.connectbot.ui.theme.ConnectBotTheme
@@ -115,6 +137,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.`when`
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
+import java.io.File
 import java.util.UUID
 import javax.inject.Inject
 
@@ -209,11 +235,11 @@ class ConsoleScreenTest {
         }
     }
 
-    private fun openShortcutConsole(profileId: UUID? = null, prompts: PromptManager = PromptManager()): TerminalBridge {
+    private fun openShortcutConsole(profileId: UUID? = null, prompts: PromptManager = PromptManager(), apps: CustomAppsSession? = null): TerminalBridge {
         val emulator = TerminalEmulatorFactory.create()
         val keyHandler = TerminalKeyListener(TerminalEmulatorKeyDispatcher(emulator))
         val bridge = mockTerminalBridge()
-        val host = Host(id = UUID(0, 1), nickname = "Volume bindings", profileId = profileId)
+        val host = Host(id = UUID(0, 1), nickname = if (apps == null) "Volume bindings" else "spark-01", profileId = profileId)
         `when`(bridge.host).thenReturn(host)
         `when`(bridge.isSessionOpen).thenReturn(true)
         `when`(bridge.terminalEmulator).thenReturn(emulator)
@@ -228,10 +254,143 @@ class ConsoleScreenTest {
         val viewModel = mock(ConsoleViewModel::class.java)
         `when`(viewModel.uiState).thenReturn(MutableStateFlow(ConsoleUiState(bridges = listOf(bridge), isLoading = false)))
         `when`(viewModel.networkStatusMessages).thenReturn(MutableSharedFlow())
+        if (apps != null) {
+            `when`(viewModel.customApps(bridge)).thenReturn(MutableStateFlow(apps))
+            `when`(bridge.canFowardPorts()).thenReturn(true)
+        }
         setContent(mockConsoleViewModel = viewModel)
         navigateToConsoleScreen(host.id)
         composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
         return bridge
+    }
+
+    private fun captureSheet(name: String) {
+        val directory = System.getenv("CONNECTBOT_SCREENSHOT_DIR") ?: return
+        val image = composeTestRule.runOnIdle {
+            val console = composeTestRule.activity.window.decorView
+            val sheet = requireNotNull(ShadowDialog.getLatestDialog().window).decorView
+            Bitmap.createBitmap(console.width, console.height, Bitmap.Config.ARGB_8888).also {
+                val canvas = Canvas(it)
+                console.draw(canvas)
+                sheet.draw(canvas)
+            }
+        }
+        File(directory, "$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w390dp-h844dp-xhdpi-qwerty")
+    fun customAppsFirstUseRefreshRetryDetailsAndShortcut() {
+        val io = StandardTestDispatcher()
+        val account = Host(username = "dev", hostname = "spark-01")
+        val example = SyncCustomApp("1", "Example service", 8080, true, false, false, "/")
+        val entries = listOf(example, example.copy(id = "2", name = "Training shell", port = 2222, interactive = true, path = "/lab"))
+        val responses = listOf(CustomAppsResult.Problem.EMPTY, CustomAppsResult.Problem.DENIED, CustomAppsResult.Visible(entries)).iterator()
+        val source = CustomAppsSource(account) { responses.next() }
+        val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
+        io.scheduler.runCurrent()
+        openShortcutConsole(apps = apps)
+        composeTestRule.runOnIdle { composeTestRule.activity.window.decorView.requestFocusFromTouch() }
+        composeTestRule.onNodeWithTag("title_bar_text_input").performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
+        composeTestRule.onNodeWithContentDescription("Custom Apps").assertDoesNotExist()
+        composeTestRule.onNodeWithContentDescription("More options").performClick()
+        composeTestRule.onNodeWithText("Custom Apps").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
+        composeTestRule.onNodeWithContentDescription("Refresh apps").assertIsNotEnabled()
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("No apps yet").assertIsDisplayed()
+        composeTestRule.onNodeWithText("dev@spark-01").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Load on connect").assertIsOff().assertHeightIsAtLeast(48.dp)
+        captureSheet("first-use")
+        composeTestRule.onNodeWithText("Refresh apps").performClick()
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("Access denied").assertIsDisplayed()
+        captureSheet("access-denied")
+        composeTestRule.onNodeWithText("Try again").performClick()
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("Example service").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Port 8080").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Interactive").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Load on connect").performClick().assertIsOn()
+        captureSheet("populated")
+        composeTestRule.onNodeWithText("Training shell").assertHeightIsAtLeast(48.dp).performClick()
+        composeTestRule.onNodeWithText("/lab").assertIsDisplayed()
+        composeTestRule.runOnIdle { (ShadowDialog.getLatestDialog() as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
+        composeTestRule.onNodeWithText("Example service").assertIsDisplayed()
+        composeTestRule.runOnIdle { (ShadowDialog.getLatestDialog() as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
+        composeTestRule.onNodeWithContentDescription("Close Custom Apps").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed().assertIsFocused()
+        composeTestRule.onNodeWithContentDescription("Custom Apps").performClick()
+        composeTestRule.onNodeWithText("Example service").assertIsDisplayed()
+        apps.close()
+    }
+
+    @Test
+    fun customAppsRotationRestoresDetailsWithinTheLiveConnection() {
+        val io = StandardTestDispatcher()
+        var reads = 0
+        val source = CustomAppsSource(Host(username = "dev", hostname = "spark-01")) {
+            reads++
+            CustomAppsResult.Visible(listOf(SyncCustomApp("1", "Example service", 8080, true, false, false, "/lab")))
+        }
+        val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
+        apps.open()
+        io.scheduler.runCurrent()
+        val restoration = StateRestorationTester(composeTestRule)
+        restoration.setContent { ConnectBotTheme { CustomAppsSheet(apps) {} } }
+        composeTestRule.onNodeWithText("Example service").performClick()
+        composeTestRule.onNodeWithText("/lab").assertIsDisplayed()
+        restoration.emulateSavedInstanceStateRestore()
+        composeTestRule.onNodeWithText("/lab").assertIsDisplayed()
+        assertEquals(1, reads)
+        apps.close()
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h560dp-xhdpi", fontScale = 2f)
+    fun customAppsBoundsNearLimitNameAndPathBeforeLayout() {
+        val fieldSize = SyncCustomAppsReader.MAX_BYTES / 2 - 256
+        // The name crosses the display boundary with a surrogate pair.
+        val name = "N".repeat(255) + "🚀" + "n".repeat(fieldSize - 257)
+        val path = "/" + "p".repeat(fieldSize)
+        val sample = requireNotNull(javaClass.getResource("/sync/custom-0.162.0-9.json")).readText()
+        val json = sample.replace("Example service", name).replace("8080/", "8080$path")
+        val catalogue = SyncCustomAppsReader.read(json.encodeToByteArray()) as SyncCustomApps.Loaded
+        val io = StandardTestDispatcher()
+        val source = CustomAppsSource(Host(username = "dev", hostname = "spark-01")) { CustomAppsResult.Visible(catalogue.apps) }
+        val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
+        apps.open()
+        io.scheduler.runCurrent()
+        composeTestRule.setContent { ConnectBotTheme { CustomAppsSheet(apps) {} } }
+        val shortName = name.take(255) + "…"
+        composeTestRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Port 8080"))
+        composeTestRule.onNodeWithText("Port 8080", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText(shortName).assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithText(shortName).assertIsDisplayed()
+        composeTestRule.onNodeWithText("Port 8080").assertIsDisplayed()
+        composeTestRule.onNodeWithText(path.take(256) + "…").performScrollTo().assertIsDisplayed()
+        apps.close()
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h560dp-xhdpi", fontScale = 2f)
+    fun customAppsNarrowScreenKeepsOverflowAndListPosition() {
+        val io = StandardTestDispatcher()
+        val entries = List(30) { SyncCustomApp("$it", "App $it", 8000 + it, true, true, false, "/lab") }
+        val source = CustomAppsSource(Host(username = "dev", hostname = "spark-01")) { CustomAppsResult.Visible(entries) }
+        val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
+        io.scheduler.runCurrent()
+        apps.setLoadOnConnect(true)
+        openShortcutConsole(apps = apps)
+        composeTestRule.onNodeWithContentDescription("Custom Apps").assertDoesNotExist()
+        composeTestRule.onNodeWithContentDescription("More options").performClick()
+        composeTestRule.onNodeWithText("Custom Apps").performScrollTo().performClick()
+        io.scheduler.runCurrent()
+        composeTestRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("App 25"))
+        composeTestRule.onNodeWithText("App 25").performClick()
+        composeTestRule.runOnIdle { (ShadowDialog.getLatestDialog() as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
+        composeTestRule.onNodeWithText("App 25").assertIsDisplayed()
+        apps.close()
     }
 
     private fun pressConsoleKey(keyCode: Int, metaState: Int = 0) {

@@ -58,6 +58,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Info
@@ -106,6 +107,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -787,7 +789,7 @@ fun ConsoleScreen(
 
     // Keyboard state
     val hasHardwareKeyboard = rememberHasHardwareKeyboard()
-    var showSoftwareKeyboard by remember { mutableStateOf(!hasHardwareKeyboard) }
+    var showSoftwareKeyboard by rememberSaveable(hasHardwareKeyboard) { mutableStateOf(!hasHardwareKeyboard) }
 
     val keyboardController = LocalSoftwareKeyboardController.current
     val navigateBack: () -> Unit = {
@@ -815,6 +817,7 @@ fun ConsoleScreen(
     }
 
     val termFocusRequester = remember { FocusRequester() }
+    val terminalSurfaceFocus = remember { FocusRequester() }
 
     var forceSize: Pair<Int, Int>? by remember { mutableStateOf(null) }
 
@@ -850,6 +853,21 @@ fun ConsoleScreen(
         .getOrNull(uiState.currentBridgeIndex)
     currentBridge?.takeIf { it.transport?.supportsZmodem == true }?.let { key(it) { ZmodemTransferDialog(it) } }
     val currentBridgeId = currentBridge?.host?.id
+    val customApps = key(currentBridge) {
+        currentBridge?.let { viewModel.customApps(it)?.collectAsState()?.value }
+    }
+    val loadApps = key(customApps) { customApps?.loadOnConnect?.collectAsState()?.value == true }
+    var customAppsId by rememberSaveable { mutableStateOf<String?>(null) }
+    var restoreCustomAppsFocus by remember(currentBridge) { mutableStateOf(false) }
+    val showCustomApps = customApps != null && customAppsId == customApps.id
+    fun openCustomApps() {
+        val session = customApps ?: return
+        if (!showMenu) menuImeWasVisible = imeVisible
+        resizeSuspended = true
+        showMenu = false
+        session.open()
+        customAppsId = session.id
+    }
     var fontSizeNotice by remember(currentBridge) { mutableStateOf<FontSizeNoticeState?>(null) }
     val activeProfile by currentBridge?.activeProfile?.collectAsState() ?: remember { mutableStateOf(null) }
     val accessibilityManager = LocalAccessibilityManager.current
@@ -897,7 +915,7 @@ fun ConsoleScreen(
     val isHardwareKeyPromptActive = promptState is PromptRequest.BiometricPrompt || promptState is PromptRequest.YubiKeyPivPrompt
 
     // Check if any modal (menu or dialog) is currently active
-    val anyModalActive = showKeyboardSettings || showMenu || showUrlScanDialog || showResizeDialog ||
+    val anyModalActive = showCustomApps || showKeyboardSettings || showMenu || showUrlScanDialog || showResizeDialog ||
         showDisconnectDialog || showSessionPickerDialog || showTextInputDialog || showConnectionInfoDialog ||
         isHardwareKeyPromptActive || currentAuthBanner != null
 
@@ -1025,6 +1043,20 @@ fun ConsoleScreen(
     val windowFocused = LocalWindowInfo.current.isWindowFocused
     val imeAnimating = WindowInsets.imeAnimationSource.getBottom(density) !=
         WindowInsets.imeAnimationTarget.getBottom(density)
+
+    LaunchedEffect(restoreCustomAppsFocus, windowFocused, anyModalActive) {
+        if (restoreCustomAppsFocus && windowFocused && !anyModalActive) {
+            withFrameNanos { }
+            restoreCustomAppsFocus = false
+            // The terminal surface and its Android IME input view are separate focus targets.
+            if (showSoftwareKeyboard) {
+                termFocusRequester.requestFocus()
+                if (menuImeWasVisible) keyboardController?.show()
+            } else {
+                terminalSurfaceFocus.requestFocus()
+            }
+        }
+    }
 
     // Popup dismissal precedes window focus restoration and the IME animation.
     // Retain the PTY size through that transition, including menus opening dialogs.
@@ -1374,7 +1406,7 @@ fun ConsoleScreen(
                                     composeController?.syncImeShortcutInputMode(imeShortcutInputMode)
                                 },
                                 modifier = Modifier.fillMaxSize(),
-                                terminalModifier = terminalModifier,
+                                terminalModifier = terminalModifier.focusRequester(terminalSurfaceFocus),
                             )
                         }
                         fontSizeNotice?.let { notice ->
@@ -1406,6 +1438,14 @@ fun ConsoleScreen(
             }
         }
 
+        if (showCustomApps) {
+            key(customApps.id) {
+                CustomAppsSheet(customApps) {
+                    customAppsId = null
+                    restoreCustomAppsFocus = true
+                }
+            }
+        }
         if (showKeyboardSettings && currentBridge != null) {
             KeyboardWorkflowDialog(onDismiss = { showKeyboardSettings = false }) {
                 ConsoleKeyboardSettings(currentBridge, onNavigateBack = { showKeyboardSettings = false })
@@ -1539,6 +1579,13 @@ fun ConsoleScreen(
                                 Icons.Default.SwapHoriz,
                                 contentDescription = stringResource(R.string.console_switch_session),
                             )
+                        }
+                    }
+
+                    val width = with(density) { LocalWindowInfo.current.containerSize.width.toDp() }
+                    if (loadApps && width >= (if (hasMultipleSessions) 408.dp else 360.dp)) {
+                        IconButton(onClick = ::openCustomApps, modifier = Modifier.size(48.dp)) {
+                            Icon(Icons.Default.Apps, stringResource(R.string.custom_apps_title))
                         }
                     }
 
@@ -1711,6 +1758,15 @@ fun ConsoleScreen(
                                     )
                                 },
                             )
+
+                            if (customApps != null) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.custom_apps_title)) },
+                                    onClick = ::openCustomApps,
+                                    leadingIcon = { Icon(Icons.Default.Apps, contentDescription = null) },
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                )
+                            }
 
                             // Port Forwards (if available)
                             if (canForwardPorts) {
