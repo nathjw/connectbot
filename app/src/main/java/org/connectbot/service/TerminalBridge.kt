@@ -378,7 +378,11 @@ class TerminalBridge {
     private val _customApps = MutableStateFlow<CustomAppsSession?>(null)
     internal val customApps = _customApps.asStateFlow()
 
+    @Volatile internal var lostAppTunnels = false
+        private set
+
     private fun clearCustomApps() {
+        _customApps.value?.let { lostAppTunnels = it.connections.value.isNotEmpty() || it.pending.value != null }
         _customApps.value?.close()
         _customApps.value = null
     }
@@ -1101,6 +1105,7 @@ class TerminalBridge {
             // A relay restart on this transport must not trigger a second automatic read.
             if ((!disconnected || connecting) && _customApps.value == null) {
                 (transport as? SSH)?.customAppsSource()?.let { source ->
+                    lostAppTunnels = false
                     _customApps.value = CustomAppsSession(manager, source, scope, dispatchers)
                 }
             }

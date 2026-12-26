@@ -31,7 +31,7 @@ import org.connectbot.sshlib.SshClient
 import java.io.ByteArrayOutputStream
 
 internal sealed interface CustomAppsResult {
-    data class Visible(val apps: List<SyncCustomApp>) : CustomAppsResult
+    data class Visible(val apps: List<SyncCustomApp>, val managed: Set<Int> = emptySet()) : CustomAppsResult
     enum class Problem : CustomAppsResult {
         EMPTY,
         HIDDEN,
@@ -46,7 +46,7 @@ internal sealed interface CustomAppsResult {
     }
 }
 
-internal class CustomAppsSource(val host: Host, val read: suspend () -> CustomAppsResult)
+internal class CustomAppsSource(val host: Host, val tunnels: AppTunnelSource? = null, val read: suspend () -> CustomAppsResult)
 
 // Only constants go into exec. Check search permission on parent directories so an
 // inaccessible Sync directory isn't reported as an unconfigured account.
@@ -65,11 +65,38 @@ internal val customAppsCommand = """
     '
 """.trimIndent()
 
-internal suspend fun SshClient.readCustomApps(): CustomAppsResult = try {
-    withTimeoutOrNull(10_000L) {
-        val channel = openSession() ?: return@withTimeoutOrNull CustomAppsResult.Problem.REJECTED
+internal suspend fun SshClient.readCustomApps(): CustomAppsResult = readMetadata(
+    customAppsCommand,
+    10_000L,
+    SyncCustomAppsReader.MAX_BYTES,
+    failure = { it },
+) { status, bytes ->
+    when (status) {
+        0L -> parseCatalogue(bytes)
+        40L -> CustomAppsResult.Problem.ABSENT
+        41L -> CustomAppsResult.Problem.DENIED
+        else -> CustomAppsResult.Problem.FAILED
+    }
+}
+
+internal suspend fun SshClient.managedPorts(ports: List<Int>): Set<Int> {
+    if (ports.isEmpty()) return emptySet()
+    return readMetadata(ownershipQuery(ports), 4000L, 6144, failure = { emptySet() }) { status, bytes ->
+        if (status != 0L) emptySet() else bytes.toString("UTF-8").lineSequence().mapNotNull { it.toIntOrNull() }.toSet().intersect(ports.toSet())
+    }
+}
+
+private suspend fun <T> SshClient.readMetadata(
+    command: String,
+    timeoutMs: Long,
+    limit: Int,
+    failure: (CustomAppsResult.Problem) -> T,
+    parse: (Long?, ByteArrayOutputStream) -> T,
+): T = try {
+    withTimeoutOrNull(timeoutMs) {
+        val channel = openSession() ?: return@withTimeoutOrNull failure(CustomAppsResult.Problem.REJECTED)
         channel.use {
-            if (!channel.requestExec(customAppsCommand)) return@use CustomAppsResult.Problem.REJECTED
+            if (!channel.requestExec(command)) return@use failure(CustomAppsResult.Problem.REJECTED)
             coroutineScope {
                 // Both streams share the channel window. Discard diagnostics, which can contain secrets.
                 val drain = launch {
@@ -78,24 +105,19 @@ internal suspend fun SshClient.readCustomApps(): CustomAppsResult = try {
                 val bytes = ByteArrayOutputStream()
                 for (chunk in channel.stdout) {
                     currentCoroutineContext().ensureActive()
-                    if (chunk.size > SyncCustomAppsReader.MAX_BYTES - bytes.size()) {
+                    if (chunk.size > limit - bytes.size()) {
                         drain.cancel()
-                        return@coroutineScope CustomAppsResult.Problem.TOO_LARGE
+                        return@coroutineScope failure(CustomAppsResult.Problem.TOO_LARGE)
                     }
                     bytes.write(chunk)
                 }
-                when ((channel.exitInfo.await() as? SessionExit.Status)?.code) {
-                    0L -> parseCatalogue(bytes)
-                    40L -> CustomAppsResult.Problem.ABSENT
-                    41L -> CustomAppsResult.Problem.DENIED
-                    else -> CustomAppsResult.Problem.FAILED
-                }
+                parse((channel.exitInfo.await() as? SessionExit.Status)?.code, bytes)
             }
         }
-    } ?: CustomAppsResult.Problem.TIMEOUT
+    } ?: failure(CustomAppsResult.Problem.TIMEOUT)
 } catch (_: Exception) {
     currentCoroutineContext().ensureActive()
-    CustomAppsResult.Problem.FAILED
+    failure(CustomAppsResult.Problem.FAILED)
 }
 
 private fun parseCatalogue(bytes: ByteArrayOutputStream): CustomAppsResult = when (val result = SyncCustomAppsReader.read(bytes.toByteArray())) {

@@ -101,6 +101,7 @@ import org.connectbot.util.titleRes
 import timber.log.Timber
 import java.io.IOException
 import java.math.BigInteger
+import java.net.InetSocketAddress
 import java.net.NoRouteToHostException
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
@@ -251,6 +252,8 @@ open class SSH : AbsTransport {
     private val portForwards = CopyOnWriteArrayList<PortForward>()
 
     // Serialize user operations, but never make shutdown wait for an SSH reply.
+    // Guarded by portForwardState. Never expose transient rules to saved-forward editors or automation.
+    private val appForwards = mutableListOf<PortForward>()
     private val portForwardState = Any()
     private val portForwardMutex = Mutex()
 
@@ -971,7 +974,11 @@ open class SSH : AbsTransport {
         }
 
         fun current() = authenticated && sessionOpen && client === destination
-        return CustomAppsSource(account) {
+        val tunnels = AppTunnelSource(
+            managedPorts = { ports -> if (current()) destination.managedPorts(ports) else emptySet() },
+            bind = { port, alternate -> if (current()) bindApp(destination, account, port, alternate) else null },
+        )
+        return CustomAppsSource(account, tunnels) {
             if (!current()) return@CustomAppsSource CustomAppsResult.Problem.FAILED
             val result = destination.readCustomApps()
             if (current()) result else CustomAppsResult.Problem.FAILED
@@ -1426,12 +1433,8 @@ open class SSH : AbsTransport {
                     jumpClients.clear()
                 }
             }
-            val forwarders = portForwards.mapNotNull { forward ->
-                val forwarder = forward.getIdentifier() as? PortForwarder
-                forward.setEnabled(false)
-                forward.setIdentifier(null)
-                forwarder
-            }
+            val forwarders = (portForwards + appForwards).mapNotNull(::detachForward)
+            appForwards.clear()
             resources to forwarders
         }
         val (closingSession, closingClient, closingJumps) = resources
@@ -1610,17 +1613,75 @@ open class SSH : AbsTransport {
         return portForwards.remove(portForward)
     }
 
-    override suspend fun enablePortForward(portForward: PortForward): Boolean = portForwardMutex.withLock {
+    private suspend fun bindApp(owner: SshClient, account: Host, port: Int, alternate: Boolean): AppTunnel? {
+        require(port in 1..65535)
+        val rule = PortForward(
+            hostId = account.id,
+            nickname = "Sync",
+            type = HostConstants.PORTFORWARD_LOCAL,
+            sourceAddr = APP_LOOPBACK,
+            sourcePort = if (alternate) 0 else port,
+            destAddr = APP_LOOPBACK,
+            destPort = port,
+            startEnabled = false,
+        )
+        synchronized(portForwardState) {
+            if (client !== owner || !authenticated || !sessionOpen) return null
+            appForwards.add(rule)
+        }
+        var published = false
+        try {
+            if (!enableForward(rule, owner)) return null
+            val handle = synchronized(portForwardState) { rule.getIdentifier() as? PortForwarder } ?: return null
+            if (!handle.isActive || handle.boundPort !in 1..65535 || (!alternate && handle.boundPort != port)) return null
+            val tunnel = AppTunnel(
+                port = handle.boundPort,
+                active = {
+                    synchronized(portForwardState) {
+                        client === owner && authenticated && sessionOpen && rule.getIdentifier() === handle && handle.isActive
+                    }
+                },
+                ready = { url -> owner.checkEndpoint(port, url) },
+                stop = { removeAppForward(rule) },
+            )
+            published = true
+            return tunnel
+        } finally {
+            if (!published) removeAppForward(rule)
+        }
+    }
+
+    private suspend fun removeAppForward(rule: PortForward) = withContext(NonCancellable) {
+        val handle = synchronized(portForwardState) {
+            if (!appForwards.remove(rule)) return@withContext
+            detachForward(rule)
+        }
+        handle?.stop()
+        Unit
+    }
+
+    override suspend fun enablePortForward(portForward: PortForward): Boolean = enableForward(portForward, null)
+
+    private suspend fun enableForward(portForward: PortForward, appOwner: SshClient?): Boolean = portForwardMutex.withLock {
+        fun registered() = if (appOwner == null) {
+            portForwards.contains(portForward)
+        } else {
+            client === appOwner && sessionOpen && appForwards.contains(portForward)
+        }
+
         val owner = synchronized(portForwardState) {
-            if (!authenticated || !portForwards.contains(portForward)) return@withLock false
+            if (!authenticated || !registered()) return@withLock false
             if (portForward.isEnabled() && portForward.getIdentifier() != null) return@withLock true
             client ?: return@withLock false
         }
 
         val forwarder: PortForwarder? = try {
             when (portForward.type) {
-                HostConstants.PORTFORWARD_LOCAL ->
+                HostConstants.PORTFORWARD_LOCAL -> if (appOwner != null) {
+                    owner.localPortForward(InetSocketAddress(APP_LOOPBACK, portForward.sourcePort), APP_LOOPBACK, portForward.destPort)
+                } else {
                     owner.localPortForward(portForward.sourcePort, portForward.destAddr ?: "", portForward.destPort)
+                }
 
                 HostConstants.PORTFORWARD_REMOTE ->
                     owner.remotePortForward(
@@ -1650,7 +1711,7 @@ open class SSH : AbsTransport {
         }
 
         synchronized(portForwardState) {
-            if (client === owner && authenticated && portForwards.contains(portForward)) {
+            if (client === owner && authenticated && registered()) {
                 portForward.setIdentifier(forwarder)
                 portForward.setEnabled(true)
                 return@withLock true
@@ -1668,13 +1729,17 @@ open class SSH : AbsTransport {
         false
     }
 
+    private fun detachForward(rule: PortForward): PortForwarder? {
+        val handle = rule.getIdentifier() as? PortForwarder
+        rule.setEnabled(false)
+        rule.setIdentifier(null)
+        return handle
+    }
+
     override suspend fun disablePortForward(portForward: PortForward): Boolean = portForwardMutex.withLock {
         val forwarder = synchronized(portForwardState) {
             if (!authenticated || !portForwards.contains(portForward) || !portForward.isEnabled()) return@withLock false
-            val active = portForward.getIdentifier() as? PortForwarder ?: return@withLock false
-            portForward.setEnabled(false)
-            portForward.setIdentifier(null)
-            active
+            detachForward(portForward) ?: return@withLock false
         }
         forwarder.stop()
         true

@@ -15,7 +15,7 @@ remote helper. Discovery can still work. There is no evidence that this entry ca
 `SyncCustomAppsReader` expects a UTF-8 JSON array. It treats IDs as opaque strings,
 requires unique IDs and unique decimal string ports in 1–65535, and preserves
 `shown`, `autoOpen` and `interactive` independently. Hidden entries remain in the model.
-The full HTTP localhost URL becomes a path for a future local tunnel. A missing or
+The full HTTP localhost URL supplies the path for a phone tunnel. A missing or
 empty URL defaults to root. Different authorities, ports, query strings, fragments
 and ambiguous paths are rejected. Script bodies and extra fields are discarded.
 
@@ -24,6 +24,61 @@ catalogues as a whole so a duplicate never leaves one entry actionable. An objec
 envelope is unsupported. A valid empty array means there are no apps. Limits, optional
 URL handling and strict validation are reader policies. Web and interactive cases in
 the tests are synthetic variations on the observed entry.
+
+## Connecting to an existing service
+
+The live SSH sheet reads the catalogue without launching anything. Interactive
+entries show details. For other entries, `autoOpen` selects browser mode. A port
+number or root path alone says nothing about the protocol. No connection is
+attempted until the user chooses an action.
+
+The optional Linux ownership check reads metadata only. On the observed Sync
+version the wrapper holds a write lock on file descriptor 9 for the life of its
+process group. ConnectBot checks for the helper and per-port script, matches
+that descriptor to the claim, then checks for a single IPv4 listener on the
+loopback or wildcard address with a socket inode held by a group member.
+It repeats the check on Open or Connect. This is evidence of a managed
+listener at the time of inspection. It cannot authenticate the service or
+guarantee the listener will remain unchanged. Missing files, denied access,
+different helper conventions and inconclusive results all lead to Review.
+Confirm the SSH account, host and destination port before proceeding.
+
+The phone binds `127.0.0.1` to the destination host’s `127.0.0.1`. If the
+preferred port is unavailable, choose whether to let the OS assign another.
+Remote TCP confirmation uses an SSH direct channel. Browser mode checks the
+actual local forwarding path with HTTP HEAD, without following redirects or
+sending credentials. Authentication challenges and a rejected HEAD method can
+still be opened in the browser. Only the browser can complete sign-in. Other
+apps on the phone can also access the local port while the tunnel is open.
+Close tunnel releases the phone listener. Disconnect closes all tunnels owned
+by that SSH session. Neither action sends a command to a remote app.
+
+## Emulator integration test
+
+`AppTunnelDeviceTest` runs only with the `fixtureHostKey` instrumentation
+argument. Use a disposable emulator and isolated test servers. The fixture
+listens on the development machine’s loopback interface, reachable at
+`10.0.2.2` in the emulator. Use three SSH listeners with a shared ephemeral
+host key and the test account `tester` with password `fixture`. Permit only
+direct TCP forwarding to loopback ports 39101 and 39102 on SSH listeners
+39111 and 39112. Deny all forwarding on 39113. No SSH shell or exec support
+is needed. Serve HTTP HEAD and GET for `/nested/a%20b/` on port 39101.
+Leave 39102 closed. Pass the base64 SSH public key blob as the pin.
+
+With the OSS debug and test APKs installed, route the second SSH listener
+through ADB so each host has a different address on the emulator.
+
+```sh
+adb reverse tcp:39112 tcp:39112
+adb shell am instrument -w -e fixtureHostKey "$FIXTURE_PUBLIC_KEY" \
+  -e class org.connectbot.transport.AppTunnelDeviceTest \
+  org.nathjw.connectbot.tests/org.connectbot.HiltTestRunner
+adb reverse --remove tcp:39112
+```
+
+Run again with `-e noBrowser true` on an emulator without an HTTP handler.
+The test supplies a synthetic catalogue to the sheet and uses real sshlib
+clients and sockets for the forwarding checks.
 
 ## Process behavior on 0.162.0-9
 

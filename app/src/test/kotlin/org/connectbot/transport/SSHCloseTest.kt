@@ -23,6 +23,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
+import org.connectbot.data.entity.Host
 import org.connectbot.data.entity.PortForward
 import org.connectbot.sshlib.PortForwarder
 import org.connectbot.sshlib.SshClient
@@ -40,6 +41,7 @@ import org.mockito.Mockito.mock
 import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
+import java.net.InetSocketAddress
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.Continuation
@@ -47,6 +49,55 @@ import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
 import kotlin.coroutines.resume
 
 class SSHCloseTest {
+    private fun appSsh(owner: SshClient) = SSH().apply {
+        host = Host(username = "dev", hostname = "server")
+        for ((field, value) in mapOf("client" to owner, "authenticated" to true, "sessionOpen" to true)) {
+            SSH::class.java.getDeclaredField(field).apply { isAccessible = true }.set(this, value)
+        }
+    }
+
+    @Test
+    fun transientListenerUsesItsActualPortAndNeverJoinsSavedRules() = runTest {
+        val client = mock(SshClient::class.java)
+        val listener = mock(PortForwarder::class.java)
+        val ssh = appSsh(client)
+        val saved = localForward()
+        ssh.addPortForward(saved)
+        val source = requireNotNull(ssh.customAppsSource()?.tunnels)
+        `when`(client.localPortForward(InetSocketAddress(APP_LOOPBACK, 0), APP_LOOPBACK, 8022)).thenReturn(listener)
+        `when`(listener.boundPort).thenReturn(48991)
+        `when`(listener.isActive).thenReturn(true)
+        val tunnel = requireNotNull(source.bind(8022, true))
+        assertEquals(48991, tunnel.port)
+        assertEquals(listOf(saved), ssh.getPortForwards())
+        assertNull(saved.getIdentifier())
+        assertTrue(tunnel.active())
+        ssh.close()
+        assertFalse(tunnel.active())
+        assertNull(source.bind(8022, true))
+        tunnel.stop()
+        verify(listener).stop()
+    }
+
+    @Test
+    fun lateTransientBindAfterCloseIsStoppedWithoutPublication() = runTest {
+        val client = mock(SshClient::class.java)
+        val listener = mock(PortForwarder::class.java)
+        val ssh = appSsh(client)
+        val source = requireNotNull(ssh.customAppsSource()?.tunnels)
+        lateinit var reply: Continuation<PortForwarder?>
+        doAnswer { invocation ->
+            @Suppress("UNCHECKED_CAST")
+            reply = invocation.rawArguments.last() as Continuation<PortForwarder?>
+            COROUTINE_SUSPENDED
+        }.`when`(client).localPortForward(InetSocketAddress(APP_LOOPBACK, 8022), APP_LOOPBACK, 8022)
+        val opening = async(start = CoroutineStart.UNDISPATCHED) { source.bind(8022, false) }
+        ssh.close()
+        reply.resume(listener)
+        assertNull(opening.await())
+        verify(listener).stop()
+    }
+
     private class ForwardingSSH(owner: SshClient?) : SSH() {
         init {
             client = owner
