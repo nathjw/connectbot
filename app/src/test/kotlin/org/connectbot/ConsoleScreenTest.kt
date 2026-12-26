@@ -114,10 +114,13 @@ import org.connectbot.terminal.ProgressState
 import org.connectbot.terminal.TerminalDimensions
 import org.connectbot.terminal.TerminalEmulator
 import org.connectbot.terminal.TerminalEmulatorFactory
+import org.connectbot.transport.AppProcess
 import org.connectbot.transport.AppTunnel
 import org.connectbot.transport.AppTunnelSource
+import org.connectbot.transport.Claim
 import org.connectbot.transport.CustomAppsResult
 import org.connectbot.transport.CustomAppsSource
+import org.connectbot.transport.ManagedApps
 import org.connectbot.ui.LocalTerminalManager
 import org.connectbot.ui.navigation.navigateToConsole
 import org.connectbot.ui.navigation.safePopBackStack
@@ -395,6 +398,84 @@ class ConsoleScreenTest {
         apps.close()
         io.scheduler.runCurrent()
         assertEquals(2, stops)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w390dp-h844dp-xhdpi-qwerty")
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun customAppsManagedLaunchStopAndChangedDefinition() {
+        val io = StandardTestDispatcher()
+        val web = SyncCustomApp("1", "Web viewer", 8080, true, true, false, "/lab", "a".repeat(64))
+        val task = web.copy(id = "2", name = "Fetch weights", port = 9000, autoOpen = false)
+        var current = web
+        var starts = 0
+        var stops = 0
+        var ready = false
+        val browser = mutableListOf<String>()
+        val remote = object : ManagedApps {
+            override suspend fun inspect(app: SyncCustomApp, launch: UUID?): AppProcess = when {
+                launch == null || stops > 0 -> AppProcess.Stopped
+                app == task -> AppProcess.Exited(0)
+                else -> AppProcess.Running(Claim(launch, 42, 123, 456), ready)
+            }
+
+            override suspend fun start(app: SyncCustomApp, revision: String, launch: UUID, previous: UUID?) {
+                starts++
+            }
+
+            override suspend fun stop(app: SyncCustomApp, revision: String, claim: Claim): Boolean {
+                stops++
+                return true
+            }
+        }
+        val tunnels = AppTunnelSource({ if (ready) setOf(web.port) else emptySet() }) { port, _ ->
+            AppTunnel(port, { true }, { ready }) {}
+        }
+        val source = CustomAppsSource(Host(username = "dev", hostname = "spark-01"), tunnels, remote) {
+            CustomAppsResult.Visible(listOf(current, task), revision = "a".repeat(64))
+        }
+        val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
+        apps.open()
+        io.scheduler.runCurrent()
+        composeTestRule.setContent { ConnectBotTheme { CustomAppsSheet(apps, openBrowser = browser::add) {} } }
+        fun click(text: String) = composeTestRule.onNodeWithText(text).performClick()
+        click("Start")
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("Complete").assertIsDisplayed()
+        assertTrue(browser.isEmpty())
+        captureSheet("jobs")
+        click("Launch")
+        composeTestRule.onNodeWithText("Starting…").assertIsDisplayed()
+        io.scheduler.runCurrent()
+        captureSheet("starting")
+        io.scheduler.advanceTimeBy(30_001)
+        captureSheet("slow")
+        ready = true
+        click("Check again")
+        io.scheduler.runCurrent()
+        assertEquals(listOf("http://127.0.0.1:8080/lab"), browser)
+        assertEquals(2, starts)
+        click("Web viewer")
+        composeTestRule.onNodeWithText("Close tunnel").assertIsDisplayed()
+        captureSheet("details")
+        click("Stop on host")
+        composeTestRule.onNodeWithText("Stop Web viewer on the host?").assertIsDisplayed()
+        composeTestRule.onNodeWithText("including desktop users", substring = true).assertIsDisplayed()
+        captureSheet("confirm")
+        click("Cancel")
+        assertEquals(0, stops)
+        click("Stop on host")
+        composeTestRule.onAllNodesWithText("Stop on host").onLast().performClick()
+        io.scheduler.runCurrent()
+        assertEquals(1, stops)
+        current = web.copy(port = 8081)
+        click("Launch")
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("Port changed from 8080 to 8081.").assertIsDisplayed()
+        captureSheet("changed")
+        assertEquals(2, starts)
+        apps.close()
     }
 
     @Test
