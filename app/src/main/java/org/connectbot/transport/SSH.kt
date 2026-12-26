@@ -210,6 +210,7 @@ open class SSH : AbsTransport {
         return (prepend + reordered + append).joinToString(",")
     }
 
+    @Volatile
     protected var client: SshClient? = null
     private var session: SshSession? = null
     private val jumpClients = mutableListOf<SshClient>()
@@ -956,6 +957,25 @@ open class SSH : AbsTransport {
         manager?.addKey(pubkey, pair)
 
         return pair
+    }
+
+    // Mosh only borrows SSH during bootstrap. Bind discovery to this exact
+    // authenticated destination, never a jump client or a replacement session.
+    internal fun customAppsSource(): CustomAppsSource? {
+        val destination = client ?: return null
+        val account = host ?: return null
+        if (javaClass != SSH::class.java || account.protocol != "ssh" || !account.wantSession ||
+            !authenticated || !sessionOpen
+        ) {
+            return null
+        }
+
+        fun current() = authenticated && sessionOpen && client === destination
+        return CustomAppsSource(account) {
+            if (!current()) return@CustomAppsSource CustomAppsResult.Problem.FAILED
+            val result = destination.readCustomApps()
+            if (current()) result else CustomAppsResult.Problem.FAILED
+        }
     }
 
     protected open suspend fun finishConnection() {
