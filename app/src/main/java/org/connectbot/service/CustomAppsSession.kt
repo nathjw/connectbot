@@ -25,6 +25,7 @@ import android.net.Uri
 import androidx.core.content.edit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -127,6 +128,7 @@ internal class CustomAppsSession(
         app: SyncCustomApp,
         confirmed: Boolean,
         alternate: Boolean,
+        isCurrent: () -> Boolean = { true },
         deliver: (Outcome) -> Unit,
     ) {
         val catalogue = result.value as? CustomAppsResult.Visible ?: return
@@ -157,6 +159,9 @@ internal class CustomAppsSession(
                     Outcome.FAILED
                 }
                 withContext(dispatchers.main) {
+                    // The active bridge can change before Compose disposes its previous sheet.
+                    // Leave a rejected first bind provisional so finally releases it.
+                    if (!isCurrent()) return@withContext
                     val response = synchronized(this@CustomAppsSession) {
                         if (!lifetime.isActive || action?.isCancelled == true) return@withContext
                         if (outcome == Outcome.REVIEW) _result.value = catalogue.copy(managed = catalogue.managed - app.port)
@@ -177,7 +182,10 @@ internal class CustomAppsSession(
         action = job
         job.invokeOnCompletion {
             synchronized(this) {
-                if (action === job) _pending.value = null
+                if (action === job) {
+                    action = null
+                    _pending.value = null
+                }
             }
         }
         job.start()
@@ -199,11 +207,14 @@ internal class CustomAppsSession(
         action?.cancel()
     }
 
+    @OptIn(DelicateCoroutinesApi::class)
     @Synchronized
     fun detach(app: SyncCustomApp) {
         val tunnel = connections.value[app] ?: return
         _connections.value = connections.value - app
-        scope.launch(start = CoroutineStart.UNDISPATCHED) { stop(tunnel) }
+        // Dispatch to IO even on close, when lifetime has already been cancelled.
+        // Atomic start guarantees entry into stop's non-cancellable cleanup.
+        scope.launch(start = CoroutineStart.ATOMIC) { stop(tunnel) }
     }
 
     private suspend fun stop(tunnel: AppTunnel) = withContext(NonCancellable + dispatchers.io) {

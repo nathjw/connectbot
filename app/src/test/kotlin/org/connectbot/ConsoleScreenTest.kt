@@ -398,6 +398,74 @@ class ConsoleScreenTest {
     }
 
     @Test
+    fun customAppsSwitchDuringFirstBindDiscardsProvisionalTunnel() {
+        val io = StandardTestDispatcher()
+        val web = SyncCustomApp("1", "Notebook", 8090, true, true, false, "/nested/path")
+        val ready = CompletableDeferred<Boolean>()
+        val launches = mutableListOf<String>()
+        var current = true
+        var stops = 0
+        val source = AppTunnelSource({ it.toSet() }) { port, _ ->
+            AppTunnel(port, { true }, { ready.await() }) { stops++ }
+        }
+        val apps = CustomAppsSession(
+            composeTestRule.activity,
+            CustomAppsSource(Host(username = "dev", hostname = "workstation"), source) { CustomAppsResult.Visible(listOf(web)) },
+            TestScope(io),
+            CoroutineDispatchers(io, io, io),
+        )
+        apps.open()
+        io.scheduler.runCurrent()
+        composeTestRule.setContent {
+            ConnectBotTheme { CustomAppsSheet(apps, isCurrent = { current }, openBrowser = launches::add) {} }
+        }
+        composeTestRule.onNodeWithText("Open").performClick()
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("Checking the service…").assertIsDisplayed()
+        // A bridge switch is visible to the view model before the sheet is disposed.
+        current = false
+        ready.complete(true)
+        io.scheduler.runCurrent()
+        assertTrue(launches.isEmpty())
+        assertTrue(apps.connections.value.isEmpty())
+        assertEquals(1, stops)
+        apps.close()
+    }
+
+    @Test
+    fun customAppsAddressClearsRetryForDifferentService() {
+        val io = StandardTestDispatcher()
+        val web = SyncCustomApp("1", "Notebook", 8090, true, true, false, "/")
+        val api = web.copy(id = "2", name = "Metrics", port = 8070, autoOpen = false)
+        val source = AppTunnelSource({ it.toSet() }) { port, _ ->
+            AppTunnel(port, { true }, { port == api.port }) {}
+        }
+        val apps = CustomAppsSession(
+            composeTestRule.activity,
+            CustomAppsSource(Host(username = "dev", hostname = "workstation"), source) { CustomAppsResult.Visible(listOf(web, api)) },
+            TestScope(io),
+            CoroutineDispatchers(io, io, io),
+        )
+        apps.open()
+        io.scheduler.runCurrent()
+        composeTestRule.setContent { ConnectBotTheme { CustomAppsSheet(apps) {} } }
+        composeTestRule.onNodeWithText("Connect").performClick()
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithContentDescription("Back").performClick()
+        composeTestRule.onNodeWithText("Open").performClick()
+        io.scheduler.runCurrent()
+        val error = composeTestRule.activity.getString(R.string.custom_apps_failed_endpoint)
+        composeTestRule.onNodeWithText(error).assertIsDisplayed()
+        composeTestRule.onNodeWithText("Try again").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Address").performScrollTo().performClick()
+        composeTestRule.onNodeWithText("On this phone").assertExists()
+        composeTestRule.onNodeWithText("Try again").assertDoesNotExist()
+        composeTestRule.onNodeWithText(error).assertDoesNotExist()
+        apps.close()
+        io.scheduler.runCurrent()
+    }
+
+    @Test
     fun customAppsOneTapBrowserReturnRotationAndLeavingDuringReadiness() {
         val io = StandardTestDispatcher()
         val web = SyncCustomApp("1", "Notebook", 8090, true, true, false, "/nested/path")
@@ -435,6 +503,7 @@ class ConsoleScreenTest {
         pending.complete(true)
         io.scheduler.runCurrent()
         assertEquals(1, launches.size)
+        assertTrue(apps.connections.value.containsKey(web))
         current = true
         composeTestRule.onNodeWithText("Open").performClick()
         composeTestRule.runOnIdle { visible.value = false }

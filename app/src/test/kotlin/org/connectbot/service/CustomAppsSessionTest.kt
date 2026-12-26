@@ -207,6 +207,48 @@ class CustomAppsSessionTest {
     }
 
     @Test
+    fun completedActionReleasesSheetCallback() = runTest(io) {
+        val apps = tunnelSession(AppTunnelSource({ it.toSet() }) { port, _ -> AppTunnel(port, { true }, { true }) {} })
+        val action = CustomAppsSession::class.java.getDeclaredField("action").apply { isAccessible = true }
+        apps.connect(web, false, false) { assertEquals(Outcome.READY, it) }
+        testScheduler.runCurrent()
+        assertNull(apps.pending.value)
+        assertNull(action.get(apps))
+        apps.connect(web, false, false) { error("Cancelled before launch") }
+        apps.cancel()
+        testScheduler.runCurrent()
+        assertNull(action.get(apps))
+        apps.close()
+        testScheduler.runCurrent()
+    }
+
+    @Test
+    fun detachAndSessionCloseQueueStopsOnIo() = runTest(io) {
+        var stops = 0
+        val apps = tunnelSession(
+            AppTunnelSource({ it.toSet() }) { port, _ ->
+                AppTunnel(port, { true }, { true }) { stops++ }
+            },
+        )
+        fun attach() {
+            apps.connect(web, false, false) { assertEquals(Outcome.READY, it) }
+            testScheduler.runCurrent()
+            assertEquals(1, apps.connections.value.size)
+        }
+        attach()
+        apps.detach(web)
+        val beforeDetachDrain = stops
+        testScheduler.runCurrent()
+        assertEquals(1, stops)
+        attach()
+        apps.close()
+        val beforeCloseDrain = stops
+        testScheduler.runCurrent()
+        assertEquals(2, stops)
+        assertEquals(listOf(0, 1), listOf(beforeDetachDrain, beforeCloseDrain))
+    }
+
+    @Test
     fun lateBindAfterDisconnectCannotReachTheReplacement() = runTest(io) {
         val release = CompletableDeferred<Unit>()
         var stops = 0

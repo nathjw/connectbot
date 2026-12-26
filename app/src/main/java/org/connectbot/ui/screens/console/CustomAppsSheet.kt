@@ -117,8 +117,12 @@ internal fun CustomAppsSheet(
     val entries = catalogue?.apps.orEmpty()
     val app = selected?.let(entries::getOrNull)
     var prompt by remember { mutableStateOf<ConnectionPrompt?>(null) }
-    var problem by remember { mutableStateOf<Int?>(null) }
-    var retry by remember { mutableStateOf<SyncCustomApp?>(null) }
+    var problem by remember { mutableStateOf<ConnectionProblem?>(null) }
+
+    fun select(index: Int?) {
+        problem = null
+        selected = index
+    }
 
     fun dismiss() {
         session.cancel()
@@ -127,25 +131,25 @@ internal fun CustomAppsSheet(
 
     fun connect(entry: SyncCustomApp, confirmed: Boolean = false, alternate: Boolean = false) {
         prompt = null
-        retry = null
         problem = null
         if (!confirmed && entry.port !in catalogue?.managed.orEmpty()) {
             prompt = ConnectionPrompt(entry, false, false)
             return
         }
-        session.connect(entry, confirmed, alternate) { outcome ->
-            if (lifecycle.currentState != Lifecycle.State.RESUMED || !isCurrent()) return@connect
+        session.connect(
+            entry,
+            confirmed,
+            alternate,
+            isCurrent = { lifecycle.currentState == Lifecycle.State.RESUMED && isCurrent() },
+        ) { outcome ->
             when (outcome) {
                 Outcome.REVIEW -> prompt = ConnectionPrompt(entry, false, false)
 
                 Outcome.UNAVAILABLE -> prompt = ConnectionPrompt(entry, true, confirmed)
 
-                Outcome.FAILED -> {
-                    retry = entry
-                    problem = R.string.custom_apps_failed_endpoint
-                }
+                Outcome.FAILED -> problem = ConnectionProblem(R.string.custom_apps_failed_endpoint, entry)
 
-                Outcome.INVALID_PATH -> problem = R.string.custom_apps_invalid
+                Outcome.INVALID_PATH -> problem = ConnectionProblem(R.string.custom_apps_invalid)
 
                 Outcome.READY -> {
                     val tunnel = session.connections.value[entry] ?: return@connect
@@ -153,9 +157,12 @@ internal fun CustomAppsSheet(
                     if (entry.browser) {
                         val url = entry.phoneAddress(tunnel.port) ?: return@connect
                         val opened = openBrowser?.invoke(url) ?: UrlUtils.openUrl(context, url).isSuccess
-                        if (!opened) problem = R.string.custom_apps_no_browser
+                        if (opened) return@connect
+                        select(entries.indexOf(entry))
+                        problem = ConnectionProblem(R.string.custom_apps_no_browser)
+                    } else {
+                        select(entries.indexOf(entry))
                     }
-                    if (!entry.browser || problem != null) selected = entries.indexOf(entry)
                 }
             }
         }
@@ -168,7 +175,7 @@ internal fun CustomAppsSheet(
         ),
     ) {
         BackHandler(enabled = app != null || pending != null) {
-            if (pending != null) session.cancel() else selected = null
+            if (pending != null) session.cancel() else select(null)
         }
         prompt?.let { request ->
             ConfirmConnection(request, session.destination, { prompt = null }) {
@@ -182,7 +189,7 @@ internal fun CustomAppsSheet(
             if (app != null) {
                 IconButton(onClick = {
                     session.cancel()
-                    selected = null
+                    select(null)
                 }, modifier = Modifier.size(48.dp)) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.button_back))
                 }
@@ -211,13 +218,13 @@ internal fun CustomAppsSheet(
                 TextButton(onClick = session::cancel) { Text(stringResource(R.string.button_cancel)) }
             }
         }
-        problem?.let { message ->
+        problem?.let { failure ->
             Text(
-                stringResource(message),
+                stringResource(failure.message),
                 Modifier.padding(horizontal = 20.dp, vertical = 8.dp).semantics { liveRegion = LiveRegionMode.Assertive },
                 color = MaterialTheme.colorScheme.error,
             )
-            retry?.let { entry ->
+            failure.retry?.let { entry ->
                 TextButton(onClick = { connect(entry) }, modifier = Modifier.padding(horizontal = 12.dp)) {
                     Text(stringResource(R.string.custom_apps_retry))
                 }
@@ -237,8 +244,7 @@ internal fun CustomAppsSheet(
                 item {
                     AppDetails(session, app, connections[app]?.port, app.port in catalogue?.managed.orEmpty(), pending == null, { connect(app) }) {
                         session.detach(app)
-                        problem = null
-                        selected = null
+                        select(null)
                     }
                 }
             } else {
@@ -269,10 +275,9 @@ internal fun CustomAppsSheet(
 
                     is CustomAppsResult.Visible -> itemsIndexed(current.apps) { index, entry ->
                         AppRow(entry, entry.port in current.managed, entry in connections, pending == null, {
-                            problem = null
-                            selected = index
+                            select(index)
                         }) {
-                            if (entry in connections && !entry.browser) selected = index else connect(entry)
+                            if (entry in connections && !entry.browser) select(index) else connect(entry)
                         }
                     }
                 }
@@ -331,6 +336,8 @@ private fun displayField(value: String): String {
     val end = if (value[MAX_DISPLAY_CHARS - 1].isHighSurrogate()) MAX_DISPLAY_CHARS - 1 else MAX_DISPLAY_CHARS
     return stringResource(R.string.custom_apps_truncated, value.substring(0, end))
 }
+
+private data class ConnectionProblem(val message: Int, val retry: SyncCustomApp? = null)
 
 private data class ConnectionPrompt(val app: SyncCustomApp, val alternate: Boolean, val confirmed: Boolean)
 
