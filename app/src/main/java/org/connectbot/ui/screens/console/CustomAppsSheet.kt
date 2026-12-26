@@ -158,6 +158,8 @@ internal fun CustomAppsSheet(
 
                 Outcome.UPDATED -> Unit
 
+                Outcome.START_REFUSED -> problem = ConnectionProblem(R.string.custom_apps_start_refused)
+
                 Outcome.STOP_FAILED -> problem = ConnectionProblem(R.string.custom_apps_stop_failed)
 
                 Outcome.FAILED -> problem = when (request) {

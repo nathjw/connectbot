@@ -180,7 +180,7 @@ internal class CustomAppsSession(
         return null
     }
 
-    enum class Outcome { READY, REVIEW, UNAVAILABLE, FAILED, INVALID_PATH, UPDATED, STOP_FAILED }
+    enum class Outcome { READY, REVIEW, UNAVAILABLE, FAILED, INVALID_PATH, UPDATED, START_REFUSED, STOP_FAILED }
 
     sealed interface Request {
         data object Connect : Request
@@ -220,7 +220,7 @@ internal class CustomAppsSession(
                 // Only a definite refusal before invocation can roll back the ID.
                 if (previous == null) launches.remove(app) else launches[app] = previous
                 report(app, inspect(app))
-                return Outcome.UPDATED
+                return Outcome.START_REFUSED
             }
             state = inspect(app)
         }
@@ -288,7 +288,7 @@ internal class CustomAppsSession(
                             if (done != null) return@withTimeoutOrNull done
                         }
                         if (!confirmed && ((!managing && app.port !in catalogue.managed) || app.port !in tunnels.managedPorts(listOf(app.port)))) {
-                            return@withTimeoutOrNull if (managing) Outcome.UPDATED else Outcome.REVIEW
+                            return@withTimeoutOrNull Outcome.REVIEW
                         }
                         val existing = connections.value[app]
                         if (existing != null && !existing.active()) detach(app)
@@ -299,7 +299,7 @@ internal class CustomAppsSession(
                         while (tunnel.active() && !tunnel.ready(address.takeIf { app.browser })) {
                             if (!managing) return@withTimeoutOrNull Outcome.FAILED
                             delay(1000)
-                            if (app.port !in tunnels.managedPorts(listOf(app.port))) return@withTimeoutOrNull Outcome.UPDATED
+                            if (app.port !in tunnels.managedPorts(listOf(app.port))) return@withTimeoutOrNull Outcome.REVIEW
                         }
                         if (!tunnel.active()) return@withTimeoutOrNull Outcome.FAILED
                         if (fresh(app) == null) return@withTimeoutOrNull Outcome.UPDATED
@@ -310,6 +310,14 @@ internal class CustomAppsSession(
                 } catch (_: Exception) {
                     currentCoroutineContext().ensureActive()
                     Outcome.FAILED
+                }
+                // Close a provisional listener before offering a reviewed connection.
+                // An existing tunnel still belongs to the session.
+                if (outcome == Outcome.REVIEW) {
+                    provisional?.let {
+                        provisional = null
+                        stop(it)
+                    }
                 }
                 // Readiness failure describes the endpoint. Only inspection or a
                 // pending mutation can invalidate the last verified process claim.

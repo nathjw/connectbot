@@ -413,6 +413,7 @@ class ConsoleScreenTest {
         var starts = 0
         var stops = 0
         var ready = false
+        var ownershipVerified = false
         val browser = mutableListOf<String>()
         val remote = object : ManagedApps {
             override suspend fun inspect(app: SyncCustomApp, launch: UUID?): AppProcess = when {
@@ -422,6 +423,7 @@ class ConsoleScreenTest {
             }
 
             override suspend fun start(app: SyncCustomApp, revision: String, launch: UUID, previous: UUID?): StartResult {
+                if (app == task && previous != null) return StartResult.REFUSED
                 starts++
                 return StartResult.SENT
             }
@@ -431,7 +433,7 @@ class ConsoleScreenTest {
                 return true
             }
         }
-        val tunnels = AppTunnelSource({ if (ready) setOf(web.port) else emptySet() }) { port, _ ->
+        val tunnels = AppTunnelSource({ if (ready && ownershipVerified) setOf(web.port) else emptySet() }) { port, _ ->
             AppTunnel(port, { true }, { ready }) {}
         }
         val source = CustomAppsSource(Host(username = "dev", hostname = "spark-01"), tunnels, remote) {
@@ -447,6 +449,12 @@ class ConsoleScreenTest {
         composeTestRule.onNodeWithText("Complete").assertIsDisplayed()
         assertTrue(browser.isEmpty())
         captureSheet("jobs")
+        click("Start")
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("This attempt didn’t start.", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithText("Complete").assertIsDisplayed()
+        assertEquals(1, starts)
+        captureSheet("refused-rerun")
         click("Launch")
         composeTestRule.onNodeWithText("Starting…").assertIsDisplayed()
         io.scheduler.runCurrent()
@@ -455,6 +463,13 @@ class ConsoleScreenTest {
         captureSheet("slow")
         ready = true
         click("Check again")
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("Unverified service").assertIsDisplayed()
+        assertTrue(browser.isEmpty())
+        captureSheet("ownership-review")
+        click("Cancel")
+        ownershipVerified = true
+        click("Open")
         io.scheduler.runCurrent()
         assertEquals(listOf("http://127.0.0.1:8080/lab"), browser)
         assertEquals(2, starts)

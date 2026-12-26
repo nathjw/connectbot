@@ -59,6 +59,7 @@ class ManagedAppsSessionTest {
     private var binds = 0
     private var stopAccepted = true
     private var listener = true
+    private var ownershipVerified = true
     private var ready = true
     private var group = 45
     private var exit: Int? = null
@@ -98,7 +99,7 @@ class ManagedAppsSessionTest {
     }
 
     private fun TestScope.session(): CustomAppsSession {
-        val tunnels = AppTunnelSource({ if (listener && occupied) it.toSet() else emptySet() }) { port, _ ->
+        val tunnels = AppTunnelSource({ if (listener && occupied && ownershipVerified) it.toSet() else emptySet() }) { port, _ ->
             binds++
             AppTunnel(port, { true }, { ready }) { detached++ }
         }
@@ -115,6 +116,59 @@ class ManagedAppsSessionTest {
 
     private fun CustomAppsSession.tap(request: Request = Request.Start, current: () -> Boolean = { true }) {
         connect(definition, false, false, current, request) { outcomes.add(it) }
+    }
+
+    @Test
+    fun listeningAppWithUnverifiedOwnershipRequiresReviewBeforeBinding() = runTest(io) {
+        occupied = true
+        val session = session()
+        ownershipVerified = false
+        session.tap(Request.Check)
+        testScheduler.runCurrent()
+        assertEquals(AppProcess.Running(null, true), session.processes.value[viewer])
+        assertEquals(listOf(Outcome.REVIEW), outcomes)
+        assertEquals(0, binds)
+        assertTrue(session.connections.value.isEmpty())
+        session.connect(viewer, confirmed = true, alternate = false) { outcomes.add(it) }
+        testScheduler.runCurrent()
+        assertEquals(listOf(Outcome.REVIEW, Outcome.READY), outcomes)
+        assertTrue(starts.isEmpty())
+    }
+
+    @Test
+    fun losingOwnershipDuringHttpStartupReleasesTunnelAndRequiresReview() = runTest(io) {
+        ready = false
+        val session = session()
+        session.connect(viewer, confirmed = false, alternate = false, request = Request.Start) {
+            assertEquals(1, detached)
+            outcomes.add(it)
+        }
+        testScheduler.runCurrent()
+        assertEquals(1, binds)
+        assertTrue(outcomes.isEmpty())
+        ownershipVerified = false
+        testScheduler.advanceTimeBy(1001)
+        assertEquals(listOf(Outcome.REVIEW), outcomes)
+        assertEquals(1, detached)
+        assertTrue(session.connections.value.isEmpty())
+        assertEquals(1, starts.size)
+        assertEquals(0, stops)
+    }
+
+    @Test
+    fun refusedRerunPreservesSuccessfulExitButReportsThisAttemptSeparately() = runTest(io) {
+        definition = viewer.copy(autoOpen = false)
+        exit = 0
+        val session = session()
+        session.tap()
+        testScheduler.runCurrent()
+        startResult = StartResult.REFUSED
+        session.tap()
+        testScheduler.runCurrent()
+        assertEquals(listOf(Outcome.UPDATED, Outcome.START_REFUSED), outcomes)
+        assertEquals(AppProcess.Exited(0), session.processes.value[definition])
+        assertEquals(1, starts.size)
+        assertEquals(0, binds)
     }
 
     @Test

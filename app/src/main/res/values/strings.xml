@@ -836,6 +836,8 @@
 	<string name="custom_apps_stopping">Stopping…</string>
 	<!-- Return to the terminal without stopping the app -->
 	<string name="custom_apps_terminal">Back to terminal</string>
+	<!-- A launch was refused before execution. A previous job result can still be visible. -->
+	<string name="custom_apps_start_refused">This attempt didn’t start. Any result shown is from a previous run.</string>
 	<!-- Destructive action in app details and confirmation -->
 	<string name="custom_apps_stop">Stop on host</string>
 	<!-- Confirmation title with the app name -->
