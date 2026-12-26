@@ -85,6 +85,8 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import org.connectbot.data.EntityIds
 import org.connectbot.data.SyncCustomApp
+import org.connectbot.data.SyncCustomApps
+import org.connectbot.data.SyncCustomAppsReader
 import org.connectbot.data.entity.Host
 import org.connectbot.data.keyboard.KeyboardItem
 import org.connectbot.data.keyboard.KeyboardLayout
@@ -341,6 +343,32 @@ class ConsoleScreenTest {
         restoration.emulateSavedInstanceStateRestore()
         composeTestRule.onNodeWithText("/lab").assertIsDisplayed()
         assertEquals(1, reads)
+        apps.close()
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h560dp-xhdpi", fontScale = 2f)
+    fun customAppsBoundsNearLimitNameAndPathBeforeLayout() {
+        val fieldSize = SyncCustomAppsReader.MAX_BYTES / 2 - 256
+        // The name crosses the display boundary with a surrogate pair.
+        val name = "N".repeat(255) + "🚀" + "n".repeat(fieldSize - 257)
+        val path = "/" + "p".repeat(fieldSize)
+        val sample = requireNotNull(javaClass.getResource("/sync/custom-0.162.0-9.json")).readText()
+        val json = sample.replace("Example service", name).replace("8080/", "8080$path")
+        val catalogue = SyncCustomAppsReader.read(json.encodeToByteArray()) as SyncCustomApps.Loaded
+        val io = StandardTestDispatcher()
+        val source = CustomAppsSource(Host(username = "dev", hostname = "spark-01")) { CustomAppsResult.Visible(catalogue.apps) }
+        val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
+        apps.open()
+        io.scheduler.runCurrent()
+        composeTestRule.setContent { ConnectBotTheme { CustomAppsSheet(apps) {} } }
+        val shortName = name.take(255) + "…"
+        composeTestRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Port 8080"))
+        composeTestRule.onNodeWithText("Port 8080", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText(shortName).assertIsDisplayed().performClick()
+        composeTestRule.onNodeWithText(shortName).assertIsDisplayed()
+        composeTestRule.onNodeWithText("Port 8080").assertIsDisplayed()
+        composeTestRule.onNodeWithText(path.take(256) + "…").performScrollTo().assertIsDisplayed()
         apps.close()
     }
 

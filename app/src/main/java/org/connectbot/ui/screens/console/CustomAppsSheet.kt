@@ -63,6 +63,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.connectbot.R
 import org.connectbot.data.SyncCustomApp
@@ -189,6 +190,16 @@ private fun CatalogueMessage(problem: Problem, onRetry: () -> Unit) {
     }
 }
 
+private const val MAX_DISPLAY_CHARS = 256
+
+// Limit the input to text measurement, including for TalkBack, without changing the catalogue.
+@Composable
+private fun displayField(value: String): String {
+    if (value.length <= MAX_DISPLAY_CHARS) return value
+    val end = if (value[MAX_DISPLAY_CHARS - 1].isHighSurrogate()) MAX_DISPLAY_CHARS - 1 else MAX_DISPLAY_CHARS
+    return stringResource(R.string.custom_apps_truncated, value.substring(0, end))
+}
+
 @Composable
 private fun AppRow(app: SyncCustomApp, onClick: () -> Unit) {
     Row(
@@ -200,7 +211,7 @@ private fun AppRow(app: SyncCustomApp, onClick: () -> Unit) {
     ) {
         Icon(if (app.interactive) Icons.Default.Terminal else Icons.Default.Apps, null, tint = MaterialTheme.colorScheme.primary)
         Column(Modifier.weight(1f)) {
-            Text(app.name, style = MaterialTheme.typography.titleMedium)
+            Text(displayField(app.name), style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Text(stringResource(R.string.custom_apps_port, app.port.toString()), style = MaterialTheme.typography.bodyMedium)
             if (app.interactive) Text(stringResource(R.string.custom_apps_interactive), color = MaterialTheme.colorScheme.primary)
         }
@@ -211,12 +222,18 @@ private fun AppRow(app: SyncCustomApp, onClick: () -> Unit) {
 @Composable
 private fun AppDetails(app: SyncCustomApp) {
     Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(app.name, style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+        Text(
+            displayField(app.name),
+            style = MaterialTheme.typography.titleLarge,
+            modifier = Modifier.semantics { heading() },
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+        )
         Text(stringResource(R.string.custom_apps_port, app.port.toString()))
         Text(stringResource(R.string.custom_apps_launch), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
         Detail(stringResource(R.string.custom_apps_interactive), stringResource(if (app.interactive) R.string.yes else R.string.no))
         Detail(stringResource(R.string.custom_apps_auto), stringResource(if (app.autoOpen) R.string.yes else R.string.no))
-        Detail(stringResource(R.string.custom_apps_path), app.path)
+        Detail(stringResource(R.string.custom_apps_path), displayField(app.path))
         HorizontalDivider()
         Text(stringResource(R.string.custom_apps_read_only), color = MaterialTheme.colorScheme.onSurfaceVariant)
     }

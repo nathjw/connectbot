@@ -780,6 +780,8 @@
 	<string name="custom_apps_auto">Auto-open</string>
 	<!-- Path portion of the configured localhost URL. -->
 	<string name="custom_apps_path">Path</string>
+	<!-- Marks the displayed prefix of an unusually long remote app name or path. -->
+	<string name="custom_apps_truncated">%1$s…</string>
 	<!-- Capability limits in app details. -->
 	<string name="custom_apps_read_only">Read-only. ConnectBot can’t launch or open this app, verify a script is installed, or check whether a service is running.</string>
 	<!-- Button that brings user to the Port Forwards List. -->
