@@ -45,6 +45,7 @@ import org.connectbot.transport.AppTunnel
 import org.connectbot.transport.Claim
 import org.connectbot.transport.CustomAppsResult
 import org.connectbot.transport.CustomAppsSource
+import org.connectbot.transport.StartResult
 import org.connectbot.transport.browser
 import org.connectbot.transport.phoneAddress
 import java.util.UUID
@@ -108,7 +109,8 @@ internal class CustomAppsSession(
 
     // Only the owning session knows launch IDs. An unacknowledged launch stays
     // outstanding until we observe its exit, a verified stop or a disconnect.
-    private val launches = mutableMapOf<SyncCustomApp, UUID>()
+    private data class Attempt(val id: UUID, val acknowledgedStop: Claim? = null)
+    private val launches = mutableMapOf<SyncCustomApp, Attempt>()
     private val _processes = MutableStateFlow<Map<SyncCustomApp, AppProcess>>(emptyMap())
     val processes = _processes.asStateFlow()
     private val _change = MutableStateFlow<Change?>(null)
@@ -120,13 +122,19 @@ internal class CustomAppsSession(
     }
 
     private suspend fun inspect(app: SyncCustomApp): AppProcess {
-        val launch = launches[app]
-        val state = source.processes?.inspect(app, launch) ?: AppProcess.Unsupported
-        return when {
-            launch != null && state == AppProcess.Stopped -> AppProcess.Uncertain
-            launch != null && state == AppProcess.Unsupported -> AppProcess.Uncertain
-            else -> state
+        val remote = source.processes ?: return AppProcess.Unsupported
+        val attempt = launches[app]
+        if (attempt?.acknowledgedStop != null) {
+            // A lost post-stop read is recoverable on Check again or refresh.
+            // Never resend Stop, or detach on an inconclusive observation.
+            if (remote.inspect(app, null) != AppProcess.Stopped) return AppProcess.Uncertain
+            launches.remove(app)
+            detach(app)
+            return AppProcess.Stopped
         }
+        val state = remote.inspect(app, attempt?.id)
+        if (attempt != null && (state == AppProcess.Stopped || state == AppProcess.Unsupported)) return AppProcess.Uncertain
+        return state
     }
 
     private suspend fun load(catalogue: CustomAppsResult) {
@@ -135,10 +143,11 @@ internal class CustomAppsSession(
         val states = mutableMapOf<SyncCustomApp, AppProcess>()
         if (source.processes != null) {
             // Discovery must stay usable on slow links and very large catalogues.
+            // Unvisited entries keep Check again, which probes just that app.
+            val eligible = apps.filter { it.scriptDigest != null }
+            for (app in eligible) states[app] = AppProcess.Uncertain
             withTimeoutOrNull(5000L) {
-                for (app in apps) {
-                    if (app.scriptDigest != null) states[app] = inspect(app)
-                }
+                for (app in eligible) states[app] = inspect(app)
             }
         }
         synchronized(this) {
@@ -194,21 +203,25 @@ internal class CustomAppsSession(
         var state = inspect(app)
         report(app, state)
         if (request is Request.Stop) {
-            if ((state as? AppProcess.Running)?.claim != request.claim || launches[app] != request.claim.launch) return Outcome.STOP_FAILED
+            val attempt = launches[app] ?: return Outcome.STOP_FAILED
+            if ((state as? AppProcess.Running)?.claim != request.claim || attempt.id != request.claim.launch) return Outcome.STOP_FAILED
             report(app, AppProcess.Uncertain)
-            val acknowledged = remote.stop(app, revision, request.claim)
-            val after = remote.inspect(app, null)
-            if (!acknowledged || after != AppProcess.Stopped) return Outcome.STOP_FAILED
-            launches.remove(app)
+            if (!remote.stop(app, revision, request.claim)) return Outcome.STOP_FAILED
+            launches[app] = attempt.copy(acknowledgedStop = request.claim)
+            val after = inspect(app)
             report(app, after)
-            detach(app)
-            return Outcome.UPDATED
+            return if (after == AppProcess.Stopped) Outcome.UPDATED else Outcome.STOP_FAILED
         }
         if (request == Request.Start && (state == AppProcess.Stopped || state is AppProcess.Exited)) {
             val id = UUID.randomUUID()
-            val previous = launches.put(app, id)
+            val previous = launches.put(app, Attempt(id))
             report(app, AppProcess.Uncertain)
-            remote.start(app, revision, id, previous)
+            if (remote.start(app, revision, id, previous?.id) == StartResult.REFUSED) {
+                // Only a definite refusal before invocation can roll back the ID.
+                if (previous == null) launches.remove(app) else launches[app] = previous
+                report(app, inspect(app))
+                return Outcome.UPDATED
+            }
             state = inspect(app)
         }
         while (true) {
@@ -298,7 +311,8 @@ internal class CustomAppsSession(
                     currentCoroutineContext().ensureActive()
                     Outcome.FAILED
                 }
-                if (request != Request.Connect && outcome == Outcome.FAILED) report(app, AppProcess.Uncertain)
+                // Readiness failure describes the endpoint. Only inspection or a
+                // pending mutation can invalidate the last verified process claim.
                 withContext(dispatchers.main) {
                     val ui = synchronized(this@CustomAppsSession) { foreground } ?: return@withContext
                     if (!ui.isCurrent()) return@withContext

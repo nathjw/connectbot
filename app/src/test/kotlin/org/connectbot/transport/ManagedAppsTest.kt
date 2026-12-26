@@ -39,6 +39,60 @@ class ManagedAppsTest {
     private val launch = UUID.randomUUID()
 
     @Test
+    fun redeployAfterValidationCannotSubstituteScriptOrHelper() {
+        assumeTrue(System.getProperty("os.name") == "Linux")
+        val home = files.newFolder("deployment")
+        val base = home.resolve("NVIDIA/Sync")
+        val helper = base.resolve("bin/nvsync-managed-port.sh")
+        val config = base.resolve("config/custom.json")
+        val out = base.resolve("logs/scripts/port-${app.port}.out")
+        val script = base.resolve("bin/scripts/port-${app.port}.bash")
+        listOf(helper, config, out, script).forEach { it.parentFile!!.mkdirs() }
+        config.writeText("[]")
+        // A local test double echoes the exact bytes passed to the helper.
+        // Neither the synthetic script nor the replacement needs to be executed.
+        val original = $$"""
+            if [ "$1" = start-background ]; then
+                shift
+                exec bash "$0" wrapper "$@"
+            fi
+            cat "$2" > "$4"
+        """.trimIndent()
+        val bytes = "reviewed".encodeToByteArray()
+        val entry = app.copy(scriptDigest = bytes.sha256())
+        val command = managedCommand(entry, config.readBytes().sha256(), start = launch)
+            .replace(SYNC_HELPER_0162, original.encodeToByteArray().sha256())
+        for (swap in listOf("script", "helper")) {
+            out.writeText("no output")
+            script.writeBytes(bytes)
+            helper.writeText(original)
+            val target = if (swap == "script") script else helper
+            target.resolveSibling("replacement").writeText(if (swap == "script") "new script" else "echo replaced > \"\$4\"")
+            val hook = "    invoke(\"start-background\","
+            val racing = command.replace(hook, "    os.replace($swap.with_name(\"replacement\"), $swap)\n$hook")
+            val process = ProcessBuilder("sh", "-c", racing).apply {
+                environment()["XDG_CONFIG_HOME"] = home.absolutePath
+            }.start()
+            val response = process.inputStream.bufferedReader().readText().trim()
+            assertEquals(process.errorStream.bufferedReader().readText(), 0, process.waitFor())
+            assertEquals("sent", response)
+            assertFalse(target.resolveSibling("replacement").exists())
+            assertEquals(swap, "reviewed", out.readText())
+        }
+    }
+
+    @Test
+    fun onlyExplicitPreflightRefusalsAllowRollback() = runTest {
+        suspend fun start(response: String?) = SshManagedApps { response }.start(app, "b".repeat(64), launch, null)
+        assertEquals(StartResult.REFUSED, start("unsupported"))
+        assertEquals(StartResult.REFUSED, start("refused"))
+        assertEquals(StartResult.SENT, start("sent"))
+        for (response in listOf(null, "", "unknown", "sent\nrefused")) {
+            assertEquals(StartResult.UNKNOWN, start(response))
+        }
+    }
+
+    @Test
     fun untrustedTextAndInvalidArgumentsCannotEnterExec() {
         val command = managedCommand(app, "b".repeat(64), start = launch)
         assertFalse("unsafe" in command)

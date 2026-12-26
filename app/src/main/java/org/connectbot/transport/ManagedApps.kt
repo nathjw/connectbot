@@ -31,11 +31,13 @@ internal sealed interface AppProcess {
     data object Unsupported : AppProcess
 }
 
+internal enum class StartResult { REFUSED, SENT, UNKNOWN }
+
 internal interface ManagedApps {
     suspend fun inspect(app: SyncCustomApp, launch: UUID?): AppProcess
 
     // Neither a returned acknowledgement nor a lost one establishes the process state.
-    suspend fun start(app: SyncCustomApp, revision: String, launch: UUID, previous: UUID?)
+    suspend fun start(app: SyncCustomApp, revision: String, launch: UUID, previous: UUID?): StartResult
 
     suspend fun stop(app: SyncCustomApp, revision: String, claim: Claim): Boolean
 }
@@ -58,8 +60,10 @@ internal class SshManagedApps(
         }
     }
 
-    override suspend fun start(app: SyncCustomApp, revision: String, launch: UUID, previous: UUID?) {
-        execute(managedCommand(app, revision, previous, launch)) ?: return
+    override suspend fun start(app: SyncCustomApp, revision: String, launch: UUID, previous: UUID?): StartResult = when (execute(managedCommand(app, revision, previous, launch))) {
+        "refused", "unsupported" -> StartResult.REFUSED
+        "sent" -> StartResult.SENT
+        else -> StartResult.UNKNOWN
     }
 
     override suspend fun stop(app: SyncCustomApp, revision: String, claim: Claim): Boolean = execute(managedCommand(app, revision, claim.launch, stop = claim)) == "stopped"
@@ -114,7 +118,9 @@ private val probe = """
 
     def require(condition):
         if not condition:
-            finish("unknown")
+            # All start preconditions precede invocation. A helper failure or
+            # lost response instead propagates as a nonzero or missing reply.
+            finish("refused" if launch != "-" else "unknown")
 
     home = Path.home()
     os.chdir(home)
@@ -143,22 +149,48 @@ private val probe = """
             require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
         return True
 
-    def matches(path, expected):
-        if not safe(path) or not 0 < path.stat().st_size <= 1048576:
-            return False
-        with path.open("rb") as stream:
-            return hashlib.sha256(stream.read(1048577)).hexdigest() == expected
+    def verified(path, expected):
+        if not safe(path):
+            finish("unsupported")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            data = stream.read(1048577)
+        if not 0 < len(data) <= 1048576 or hashlib.sha256(data).hexdigest() != expected:
+            finish("unsupported")
+        return data
+
+    # The supervisor and wrapper reopen both arguments. Inherit sealed
+    # snapshots above the descriptors reserved for the lease and reporting.
+    # No deployment file is created, locked against editing, or rewritten.
+    seals = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW
+    def snapshot(data):
+        temp = os.memfd_create("sync", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+        try:
+            require(os.write(temp, data) == len(data))
+            fcntl.fcntl(temp, fcntl.F_ADD_SEALS, seals)
+            os.lseek(temp, 0, os.SEEK_SET)
+            return fcntl.fcntl(temp, fcntl.F_DUPFD_CLOEXEC, 32)
+        finally:
+            os.close(temp)
+
+    def pinned_argument(proc, argument, expected):
+        match = re.fullmatch(rb"/proc/self/fd/([0-9]{1,9})", argument)
+        require(match and int(match[1]) >= 32)
+        with (proc / "fd" / match[1].decode()).open("rb") as stream:
+            require(fcntl.fcntl(stream, fcntl.F_GET_SEALS) & seals == seals)
+            require(hashlib.sha256(stream.read(1048577)).hexdigest() == expected)
 
     for path in (base, helper.parent, script.parent, config.parent, base / "session", record.parent, base / "logs", out.parent, diag):
         safe(path, True)
-    if not matches(helper, "$SYNC_HELPER_0162") or not matches(script, script_hash):
-        finish("unsupported")
+    helper_fd = snapshot(verified(helper, "$SYNC_HELPER_0162"))
+    script_fd = snapshot(verified(script, script_hash))
+    pinned_helper = "/proc/self/fd/%d" % helper_fd
+    pinned_script = "/proc/self/fd/%d" % script_fd
     require(out.parent.is_dir() and os.access(out.parent, os.W_OK))
     for path in (out, err, diag / "launch", diag / "exit", diag / "launch.tmp", diag / "exit.tmp"):
         safe(path)
 
     def invoke(*args):
-        return subprocess.run(["bash", helper, *args], stdin=subprocess.DEVNULL,
+        return subprocess.run(["bash", pinned_helper, *args], pass_fds=(helper_fd, script_fd), stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=6, check=True).stdout
 
     def listeners():
@@ -223,7 +255,14 @@ private val probe = """
             require(re.fullmatch(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", token))
             require(previous in ("-", token))
             argv = (proc / "cmdline").read_bytes().split(b"\0")
-            require(argv == [os.fsencode(a) for a in ("bash", helper, "__wrapper", script, record, "background", token, err, "")])
+            require(len(argv) == 9 and argv[0] == b"bash" and argv[2] == b"__wrapper")
+            require(argv[4:] == [os.fsencode(a) for a in (record, "background", token, err, "")])
+            if previous == "-" and argv[1] == os.fsencode(helper):
+                # A desktop wrapper is never granted phone stop authority.
+                require(argv[3] == os.fsencode(script))
+            else:
+                pinned_argument(proc, argv[1], "$SYNC_HELPER_0162")
+                pinned_argument(proc, argv[3], script_hash)
             birth = (proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
             require(not sockets or owns(pid, sockets[0]))
             require(os.path.samefile(lease.fileno(), record) and os.path.samefile(record, proc / "fd/9"))
@@ -232,11 +271,13 @@ private val probe = """
     state = inspect()
     if revision == "-":
         finish(state)
-    require(matches(config, revision) and matches(helper, "$SYNC_HELPER_0162") and matches(script, script_hash))
+    verified(config, revision)
+    verified(helper, "$SYNC_HELPER_0162")
+    verified(script, script_hash)
     if launch != "-":
         require(state == "stopped" or state.startswith("exit "))
         require(not listeners())
-        invoke("start-background", script, record, out, err, launch)
+        invoke("start-background", pinned_script, record, out, err, launch)
         finish("sent")
     require(state.split()[:5] == ["running", previous, group, started, inode])
     invoke("stop", group, record)

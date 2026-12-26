@@ -126,6 +126,14 @@ The implementation under test uses the following restrictions.
   Its presence alone cannot qualify a release. The candidate probe requires
   Linux, Python 3 in isolated mode, Bash, a readable procfs, advisory locks
   and private account-owned files. Missing tools or evidence fail closed.
+  The host must also support Python’s `os.memfd_create` and Linux file seals.
+  The probe holds the verified helper and script bytes in sealed anonymous
+  files. The wrapper inherits those descriptors and opens them through
+  `/proc/self/fd`. A concurrent desktop replacement cannot substitute new
+  bytes. The probe verifies the wrapper’s descriptors, seals and digests
+  again when checking a phone claim. Confirm descriptor inheritance and
+  script compatibility during qualification, since the script sees a
+  descriptor path in `$0` and `BASH_SOURCE`.
 * The reader retains a digest of nonblank script content for comparison to
   the deployed bytes. A second digest binds an operation to the exact
   catalogue read just before it. The SSH operation uses the authenticated
@@ -137,7 +145,12 @@ The implementation under test uses the following restrictions.
   stopped. The confirmation binds the launch ID, group, birth time and inode.
   The helper and a subsequent inspection must both confirm shutdown before
   the phone releases the corresponding tunnel.
-* Check again observes the existing attempt. An unlocked stale record,
+* Check again probes one app even if the discovery budget expired early.
+  A pre-launch refusal restores the prior attempt. A lost reply preserves
+  the new UUID. A readiness timeout leaves a verified claim available for
+  a fresh stop check. After an acknowledged stop, refresh or Check again
+  can finish verification and release the tunnel without resending Stop.
+  An unlocked stale record,
   missing acknowledgement or empty observation cannot report success.
   Completion requires a matching UUID and a valid exit code. The helper’s
   diagnostic tail stays on the host. Closing a tunnel or leaving the terminal

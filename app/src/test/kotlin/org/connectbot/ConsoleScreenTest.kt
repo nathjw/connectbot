@@ -121,6 +121,7 @@ import org.connectbot.transport.Claim
 import org.connectbot.transport.CustomAppsResult
 import org.connectbot.transport.CustomAppsSource
 import org.connectbot.transport.ManagedApps
+import org.connectbot.transport.StartResult
 import org.connectbot.ui.LocalTerminalManager
 import org.connectbot.ui.navigation.navigateToConsole
 import org.connectbot.ui.navigation.safePopBackStack
@@ -420,8 +421,9 @@ class ConsoleScreenTest {
                 else -> AppProcess.Running(Claim(launch, 42, 123, 456), ready)
             }
 
-            override suspend fun start(app: SyncCustomApp, revision: String, launch: UUID, previous: UUID?) {
+            override suspend fun start(app: SyncCustomApp, revision: String, launch: UUID, previous: UUID?): StartResult {
                 starts++
+                return StartResult.SENT
             }
 
             override suspend fun stop(app: SyncCustomApp, revision: String, claim: Claim): Boolean {

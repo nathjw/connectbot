@@ -22,6 +22,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
@@ -37,6 +38,7 @@ import org.connectbot.transport.Claim
 import org.connectbot.transport.CustomAppsResult
 import org.connectbot.transport.CustomAppsSource
 import org.connectbot.transport.ManagedApps
+import org.connectbot.transport.StartResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -61,11 +63,15 @@ class ManagedAppsSessionTest {
     private var group = 45
     private var exit: Int? = null
     private var occupied = false
+    private var startResult = StartResult.SENT
+    private var loseStopInspection = false
+    private var slowFirst = false
     private var lost = false
     private var reply: CompletableDeferred<Unit>? = null
     private val host = Host(username = "dev", hostname = "spark", port = 2222)
     private val remote = object : ManagedApps {
         override suspend fun inspect(app: SyncCustomApp, launch: UUID?): AppProcess {
+            if (app.id == "slow") awaitCancellation()
             if (lost) return AppProcess.Uncertain
             if (!occupied) return AppProcess.Stopped
             if (launch != null) {
@@ -75,15 +81,18 @@ class ManagedAppsSessionTest {
             return AppProcess.Running(launch?.let { Claim(it, group, 123, 456) }, listener)
         }
 
-        override suspend fun start(app: SyncCustomApp, revision: String, launch: UUID, previous: UUID?) {
+        override suspend fun start(app: SyncCustomApp, revision: String, launch: UUID, previous: UUID?): StartResult {
+            if (startResult == StartResult.REFUSED) return startResult
             starts.add(launch)
-            occupied = true
+            occupied = startResult == StartResult.SENT
             reply?.await()
+            return startResult
         }
 
         override suspend fun stop(app: SyncCustomApp, revision: String, claim: Claim): Boolean {
             stops++
             if (stopAccepted) occupied = false
+            if (loseStopInspection) lost = true
             return stopAccepted
         }
     }
@@ -93,7 +102,10 @@ class ManagedAppsSessionTest {
             binds++
             AppTunnel(port, { true }, { ready }) { detached++ }
         }
-        val source = CustomAppsSource(host, tunnels, remote) { CustomAppsResult.Visible(listOf(definition), revision = "a".repeat(64)) }
+        val source = CustomAppsSource(host, tunnels, remote) {
+            val apps = if (slowFirst) listOf(viewer.copy(id = "slow", port = 8000), definition) else listOf(definition)
+            CustomAppsResult.Visible(apps, revision = "a".repeat(64))
+        }
         val context = ApplicationProvider.getApplicationContext<Context>()
         return CustomAppsSession(context, source, backgroundScope, CoroutineDispatchers(io, io, io)).apply {
             open()
@@ -103,6 +115,103 @@ class ManagedAppsSessionTest {
 
     private fun CustomAppsSession.tap(request: Request = Request.Start, current: () -> Boolean = { true }) {
         connect(definition, false, false, current, request) { outcomes.add(it) }
+    }
+
+    @Test
+    fun refusedStartCanRecoverWithoutReconnecting() = runTest(io) {
+        val session = session()
+        startResult = StartResult.REFUSED
+        session.tap()
+        testScheduler.runCurrent()
+        assertNull(session.pending.value)
+        startResult = StartResult.SENT
+        session.refresh()
+        testScheduler.runCurrent()
+        assertEquals(AppProcess.Stopped, session.processes.value[viewer])
+        session.tap()
+        testScheduler.runCurrent()
+        assertEquals(1, starts.size)
+        assertEquals(Outcome.READY, outcomes.last())
+    }
+
+    @Test
+    fun refusalRestoresPreviousExitAndAmbiguousReplyBlocksRelaunch() = runTest(io) {
+        val session = session()
+        exit = 7
+        session.tap()
+        testScheduler.runCurrent()
+        startResult = StartResult.REFUSED
+        session.tap()
+        testScheduler.runCurrent()
+        assertEquals(AppProcess.Exited(7), session.processes.value[viewer])
+        startResult = StartResult.UNKNOWN
+        session.tap()
+        testScheduler.advanceTimeBy(30_001)
+        assertEquals(AppProcess.Uncertain, session.processes.value[viewer])
+        session.tap()
+        testScheduler.runCurrent()
+        assertEquals(2, starts.size)
+        occupied = true
+        exit = null
+        session.tap(Request.Check)
+        testScheduler.runCurrent()
+        val state = session.processes.value[viewer] as AppProcess.Running
+        assertEquals(starts.last(), state.claim?.launch)
+        assertEquals(Outcome.READY, outcomes.last())
+    }
+
+    @Test
+    fun acknowledgedStopFinishesOnLaterCheckOrRefresh() = runTest(io) {
+        for (refresh in listOf(false, true)) {
+            val session = session()
+            session.tap()
+            testScheduler.runCurrent()
+            val claim = requireNotNull((session.processes.value[viewer] as AppProcess.Running).claim)
+            val before = stops
+            loseStopInspection = true
+            session.tap(Request.Stop(claim))
+            testScheduler.runCurrent()
+            assertEquals(AppProcess.Uncertain, session.processes.value[viewer])
+            assertEquals(before, detached)
+            lost = false
+            if (refresh) session.refresh() else session.tap(Request.Check)
+            testScheduler.runCurrent()
+            assertEquals(AppProcess.Stopped, session.processes.value[viewer])
+            assertEquals(before + 1, stops)
+            assertEquals(before + 1, detached)
+            assertTrue(session.connections.value.isEmpty())
+            session.close()
+        }
+    }
+
+    @Test
+    fun readinessTimeoutRetainsRunningClaimForStop() = runTest(io) {
+        listener = false
+        val session = session()
+        session.tap()
+        testScheduler.advanceTimeBy(30_001)
+        assertEquals(Outcome.FAILED, outcomes.last())
+        val expected = Claim(starts.single(), group, 123, 456)
+        assertEquals(AppProcess.Running(expected, false), session.processes.value[viewer])
+        session.tap(Request.Stop(expected))
+        testScheduler.runCurrent()
+        assertEquals(1, stops)
+        assertEquals(AppProcess.Stopped, session.processes.value[viewer])
+    }
+
+    @Test
+    fun discoveryTimeoutStillOffersCheckForSecondApp() = runTest(io) {
+        slowFirst = true
+        val session = session()
+        testScheduler.advanceTimeBy(5001)
+        assertEquals(AppProcess.Uncertain, session.processes.value[viewer])
+        session.tap(Request.Check)
+        testScheduler.runCurrent()
+        assertEquals(AppProcess.Stopped, session.processes.value[viewer])
+        assertTrue(starts.isEmpty())
+        session.tap()
+        testScheduler.runCurrent()
+        assertEquals(Outcome.READY, outcomes.last())
     }
 
     @Test
