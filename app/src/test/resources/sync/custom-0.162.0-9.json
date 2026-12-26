@@ -1,0 +1,12 @@
+[
+  {
+    "id": "0123456789abcdef0123456789abcdef012",
+    "port": "8080",
+    "scriptContent": "",
+    "name": "Example service",
+    "shown": true,
+    "url": "http://localhost:8080/",
+    "autoOpen": false,
+    "interactive": false
+  }
+]
