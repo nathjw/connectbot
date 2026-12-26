@@ -17,30 +17,14 @@
 
 package org.connectbot.buildlogic
 
-// Stable patch slots occupy the lower half of each minor version's range.
-// The upper half is reserved for the following minor version's alpha builds.
 object AndroidVersions {
-    fun code(tag: String, commits: Int): Int {
-        val match = Regex("""v([0-9]+)\.([0-9]+)\.([0-9]+)(-alpha)?""").matchEntire(tag)
-        requireNotNull(match) { "Unsupported version anchor: $tag" }
-        val (majorText, minorText, patchText, prerelease) = match.destructured
-        val major = majorText.toInt()
-        val minor = minorText.toInt()
-        val patch = patchText.toInt()
-        require(major in 0..209 && minor in 0..99 && patch in 0..49) {
-            "Version components exceed allocated ranges: $tag (patch must be <= 49)"
-        }
-        val alpha = prerelease.isNotEmpty()
-        if (alpha) {
-            require(patch == 0 && minor > 0) { "Alpha anchors require a new minor version: $tag" }
-        }
-        val capacity = if (alpha) 50_000 else 1_000
-        require(commits in 0 until capacity) {
-            "Version range exhausted for $tag: $commits commits (limit $capacity); create the next stable release"
-        }
-        val base = major * 10_000_000L + minor * 100_000L + patch * 1_000L
-        val code = base - (if (alpha) 50_000 else 0) + commits
-        require(code in 1..2_100_000_000L) { "Android version code out of range: $code" }
-        return code.toInt()
+    // Reserve 999 for the stable build so Android can upgrade from any RC.
+    private val tagPattern = Regex("""v(0|[1-9][0-9]{0,2})[.](0|[1-9][0-9]?)[.](0|[1-9][0-9]?)(?:-rc[.]([1-9][0-9]{0,2}))?""")
+
+    fun code(tag: String): Int {
+        val match = requireNotNull(tagPattern.matchEntire(tag)) { "Expected vX.Y.Z or vX.Y.Z-rc.N" }
+        val (major, minor, patch, rc) = match.destructured
+        require(major.toInt() <= 209 && (rc.isEmpty() || rc.toInt() <= 998)) { "Version exceeds Android slot range" }
+        return major.toInt() * 10_000_000 + minor.toInt() * 100_000 + patch.toInt() * 1_000 + (rc.toIntOrNull() ?: 999)
     }
 }

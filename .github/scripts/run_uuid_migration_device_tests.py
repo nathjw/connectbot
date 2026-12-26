@@ -48,7 +48,7 @@ def main():
         subprocess.run(["adb", "install", "--no-streaming", "-r", "-t", apk], check=True)
     result = subprocess.run(
         ["adb", "shell", "am", "instrument", "-w", "-r", "-e", "class", TEST_CLASS,
-         "org.connectbot.tests/org.connectbot.HiltTestRunner"],
+         "org.nathjw.connectbot.tests/org.connectbot.HiltTestRunner"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     directory = Path("app/build/outputs/androidTest-results/connected/debug/flavors/oss/uuid-direct")
