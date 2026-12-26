@@ -106,7 +106,8 @@ jobs:
           apk="connectbot-$RELEASE_TAG.apk"
           "$tools/apksigner" sign --ks "$key" --ks-key-alias connectbot --ks-pass env:KEYSTORE_PASSWORD \
             --out "$apk" app-oss-release-unsigned.apk
-          "$tools/apksigner" verify --verbose --print-certs "$apk"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/certificate"
+          grep -F "certificate SHA-256 digest: b8019f8f76dba4ef383b9d432278d25af0dfec2f5bcb8922cfb98260a0066109" "$RUNNER_TEMP/certificate"
           "$tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging"
           grep -F "package: name='org.nathjw.connectbot'" "$RUNNER_TEMP/badging" | grep -F "versionName='$RELEASE_TAG-oss'"
           sha256sum "$apk" > "$apk.sha256"

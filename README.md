@@ -21,6 +21,9 @@ Download the signed OSS APK from [this fork’s GitHub releases](https://github.
 Open the APK on Android to install or update it. The package is
 `org.nathjw.connectbot`, so it can coexist with upstream ConnectBot. It has its own
 settings and signing key. Each release also includes a SHA-256 checksum.
+The expected signing certificate SHA-256 fingerprint is
+
+`b8019f8f76dba4ef383b9d432278d25af0dfec2f5bcb8922cfb98260a0066109`
 
 For upstream ConnectBot, see [Google Play](https://play.google.com/store/apps/details?id=org.connectbot)
 and the [upstream verification guide](https://connectbot.org/guides/verify-installation/).
