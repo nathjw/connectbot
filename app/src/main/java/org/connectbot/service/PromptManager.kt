@@ -90,6 +90,7 @@ class PromptManager {
     suspend fun requestBiometricAuth(
         keyNickname: String,
         keystoreAlias: String,
+        loginPrompt: String,
     ): Boolean {
         val deferred = CompletableDeferred<PromptResponse>()
         currentDeferred = deferred
@@ -98,6 +99,7 @@ class PromptManager {
             PromptRequest.BiometricPrompt(
                 keyNickname = keyNickname,
                 keystoreAlias = keystoreAlias,
+                loginPrompt = loginPrompt,
             )
         }
 
@@ -239,6 +241,7 @@ sealed class PromptRequest {
     data class BiometricPrompt(
         val keyNickname: String,
         val keystoreAlias: String,
+        val loginPrompt: String,
     ) : PromptRequest()
 
     /** Prompt to connect a FIDO2 security key */

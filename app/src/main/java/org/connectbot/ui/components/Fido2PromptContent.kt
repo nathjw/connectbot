@@ -24,8 +24,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Nfc
@@ -67,6 +69,7 @@ internal fun Fido2ConnectPromptContent(
         modifier = Modifier
             .fillMaxWidth()
             .background(terminalColors.overlayBackground)
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -121,6 +124,7 @@ fun Fido2NfcTapOverlay(
         modifier = modifier
             .fillMaxWidth()
             .background(terminalColors.overlayBackground)
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -181,6 +185,7 @@ internal fun Fido2PinPromptContent(
         modifier = Modifier
             .fillMaxWidth()
             .background(terminalColors.overlayBackground)
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
     ) {
         Row(

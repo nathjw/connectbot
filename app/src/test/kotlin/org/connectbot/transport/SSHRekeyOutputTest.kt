@@ -158,13 +158,13 @@ class SSHRekeyOutputTest {
         val prompts = mock(PromptManager::class.java)
         `when`(bridge.promptManager).thenReturn(prompts)
         val question = context.getString(R.string.prompt_continue_connecting)
-        `when`(prompts.requestBooleanPrompt(null, question)).thenReturn(true)
+        `when`(prompts.requestBooleanPrompt(expectedChangedKeyWarningMessage(), question)).thenReturn(true)
 
         assertTrue(SSH(host, bridge, manager).ConnectBotHostKeyVerifier().verify(key))
 
         verify(bridge).outputLine(context.getString(R.string.host_verification_failure_warning))
         verify(bridge).outputLine(expectedFingerprintMessage())
-        verify(prompts).requestBooleanPrompt(null, question)
+        verify(prompts).requestBooleanPrompt(expectedChangedKeyWarningMessage(), question)
         verify(repository).saveKnownHostBlocking(host, host.hostname, host.port, key.type, keyBytes)
         assertLogContains(expectedChangedKeyWarningMessage())
     }

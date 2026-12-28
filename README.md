@@ -6,6 +6,10 @@ ConnectBot is a [Secure Shell](https://en.wikipedia.org/wiki/Secure_Shell)
 client for Android that lets you connect to remote servers over a
 cryptographically secure link.
 
+On hosts with visible [NVIDIA Sync Custom Apps](docs/nvidia-sync.md), this fork
+opens the app list after SSH login. Tap **Terminal** to use the shell, or turn
+off **Open apps first on this host** to skip discovery on future connections.
+
 ### Post-quantum support
 
 ConnectBot supports hybrid ML-KEM-768/X25519 or SNTRUP761/X25519 key exchange.

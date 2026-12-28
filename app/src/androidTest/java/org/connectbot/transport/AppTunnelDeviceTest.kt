@@ -47,7 +47,7 @@ import org.connectbot.sshlib.ConnectResult
 import org.connectbot.sshlib.HostKeyVerifier
 import org.connectbot.sshlib.SshClient
 import org.connectbot.sshlib.SshClientConfig
-import org.connectbot.ui.screens.console.CustomAppsSheet
+import org.connectbot.ui.screens.console.CustomAppsScreen
 import org.connectbot.ui.theme.ConnectBotTheme
 import org.connectbot.util.HostConstants
 import org.junit.Assert.assertEquals
@@ -85,7 +85,7 @@ class AppTunnelDeviceTest {
                 scenario.onActivity { activity ->
                     session = CustomAppsSession(activity, source, owner, CoroutineDispatchers(Dispatchers.Default, Dispatchers.IO, Dispatchers.Main))
                     session.open()
-                    activity.setContent { ConnectBotTheme { CustomAppsSheet(session) {} } }
+                    activity.setContent { ConnectBotTheme { CustomAppsScreen(session) {} } }
                 }
                 compose.waitUntil(10_000) { session.result.value != null }
                 compose.onNodeWithText("Review").performClick()
@@ -110,7 +110,7 @@ class AppTunnelDeviceTest {
                         android.content.res.Configuration.ORIENTATION_LANDSCAPE
                 }
                 scenario.onActivity { activity ->
-                    activity.setContent { ConnectBotTheme { CustomAppsSheet(session) {} } }
+                    activity.setContent { ConnectBotTheme { CustomAppsScreen(session) {} } }
                 }
                 assertTrue(tunnel.active())
                 assertTrue(runBlocking { tunnel.ready(address) })

@@ -52,6 +52,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.mockito.Mockito.RETURNS_DEEP_STUBS
+import org.mockito.Mockito.clearInvocations
+import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.mockConstruction
 import org.mockito.Mockito.times
@@ -253,6 +255,26 @@ class TerminalBridgePortForwardTest {
             assertNull(tunnels.bind(8123, true))
             ServerSocket(port, 1, loopback).use { assertTrue(it.isBound) }
         }
+        bridge.cleanup()
+    }
+
+    @Test
+    fun customAppsSessionExitRetainsUnreadOutputEvenIfTerminalReopensDuringDisconnect() {
+        val bridge = createBridge()
+        attachSsh(bridge, mock(SshClient::class.java))
+        clearInvocations(bridge.manager)
+        bridge.onOutputReceived()
+        assertTrue(bridge.sessionAttention.snapshot().unreadOutput)
+        doAnswer {
+            // Dropping the apps session can display the terminal before disconnect finishes.
+            assertNull(bridge.customApps.value)
+            bridge.sessionAttention.onOpened()
+        }.`when`(bridge.manager).onSessionEnded(bridge, DisconnectReason.SESSION_EXIT)
+
+        bridge.dispatchDisconnect(DisconnectReason.SESSION_EXIT)
+
+        assertFalse(bridge.isAwaitingClose())
+        verify(bridge.manager).notifyBridgeStateChanged()
         bridge.cleanup()
     }
 

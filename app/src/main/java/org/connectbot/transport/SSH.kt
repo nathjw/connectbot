@@ -35,6 +35,8 @@ import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -284,21 +286,22 @@ open class SSH : AbsTransport {
         bridge?.outputLine(header)
         bridge?.outputLine(trimmedBanner)
 
-        val urls = UrlUtils.extractUrls(trimmedBanner)
-        if (urls.isNotEmpty()) {
-            bridge?.enqueueAuthBanner(sourceName, trimmedBanner, urls, languageTag)
-        }
+        bridge?.enqueueAuthBanner(sourceName, trimmedBanner, UrlUtils.extractUrls(trimmedBanner), languageTag)
     }
 
-    private fun Host.authBannerSourceName(): String {
-        if (nickname.isNotBlank()) return nickname
+    private fun Host.authBannerSourceName(): String = nickname.ifBlank { loginAddress() }
 
-        val userPrefix = username.takeIf { it.isNotBlank() }?.let { "$it@" } ?: ""
-        return if (port == DEFAULT_PORT) {
-            "$userPrefix$hostname"
-        } else {
-            "$userPrefix$hostname:$port"
-        }
+    private fun Host.loginAddress(login: String = username): String = buildString {
+        if (login.isNotBlank()) append(login).append('@')
+        append(hostnameForDisplay())
+        if (port != DEFAULT_PORT) append(':').append(port)
+    }
+
+    // A jump host can share a nickname and credentials with the destination.
+    private fun Host.loginPrompt(jump: Boolean, login: String = username): String {
+        val address = loginAddress(login)
+        val label = if (jump) R.string.prompt_ssh_jump_host else R.string.prompt_ssh_destination
+        return manager?.res?.getString(label, address) ?: address
     }
 
     internal fun preferredHostKeyAlgorithms(currentHost: Host, supported: String): String {
@@ -394,20 +397,18 @@ open class SSH : AbsTransport {
                 val fingerprintMessage = res?.getString(R.string.host_fingerprint, algorithmName, fingerprint)
                 val warningMessage = listOfNotNull(header, hostname, warning, fingerprintMessage).joinToString("\n")
                 Timber.w("%s", warningMessage)
-                val instructions = if (hasAcceptedHostKey) {
-                    warningMessage
-                } else {
+                if (!hasAcceptedHostKey) {
                     val border = "@".repeat(header.length)
                     bridge?.outputLine(border)
                     bridge?.outputLine(header)
                     bridge?.outputLine(border)
                     bridge?.outputLine(warning)
                     bridge?.outputLine(fingerprintMessage)
-                    null
                 }
 
+                // Login and rekey can both prompt while the terminal is hidden.
                 val result = bridge?.requestBooleanPrompt(
-                    instructions,
+                    warningMessage,
                     res?.getString(R.string.prompt_continue_connecting) ?: "",
                 )
                 if (result != null && result) {
@@ -448,7 +449,7 @@ open class SSH : AbsTransport {
         credentialMethods.clear()
         if (host?.username.isNullOrEmpty()) {
             val username = requestLoginPrompt(
-                null,
+                host?.loginPrompt(jump = false),
                 manager?.res?.getString(R.string.prompt_username),
                 false,
             )
@@ -462,6 +463,7 @@ open class SSH : AbsTransport {
 
         val currentHost = host ?: return null
         val authBannerSourceName = currentHost.authBannerSourceName()
+        val loginPrompt = currentHost.loginPrompt(jump = false)
         var keyboardInteractiveStarted = false
 
         val loadedKeys = manager?.loadedKeypairs?.entries?.sortedBy { it.key }?.map { it.key to it.value }.orEmpty()
@@ -509,7 +511,7 @@ open class SSH : AbsTransport {
                                 pivKey = pivAuthenticationKey(pubkey)
                                 pivKey?.let { keys.addAll(it.offers) }
                             } else {
-                                val pair = getAuthenticationKey(pubkey)
+                                val pair = getAuthenticationKey(pubkey, loginPrompt)
                                 if (pair != null) {
                                     uncachedKey = uncachedAuthenticationKey(pubkey, pair)
                                     try {
@@ -527,11 +529,11 @@ open class SSH : AbsTransport {
                     }
 
                     override suspend fun onSignatureRequest(key: AuthPublicKey, dataToSign: ByteArray): ByteArray? {
-                        if (key.algorithmName.startsWith("sk-")) return signFido2Key(key, dataToSign)
+                        if (key.algorithmName.startsWith("sk-")) return signFido2Key(key, dataToSign, loginPrompt)
                         pivKey?.takeIf { key in it.offers }?.let {
                             return requestPivSignature(it, currentHost, currentHost.username, dataToSign, key.algorithmName)
                         }
-                        val keyPair = confirmedAuthenticationKey(client, key, uncachedKey) ?: return null
+                        val keyPair = confirmedAuthenticationKey(client, key, loginPrompt, uncachedKey) ?: return null
                         return try {
                             SshSigning.signWithKeyPair(key.algorithmName, keyPair, dataToSign)
                         } catch (e: Exception) {
@@ -686,6 +688,7 @@ open class SSH : AbsTransport {
     private suspend fun confirmedAuthenticationKey(
         authClient: SshClient?,
         key: AuthPublicKey,
+        loginPrompt: String,
         uncachedKey: UncachedAuthenticationKey? = null,
     ): KeyPair? {
         authClient ?: return null
@@ -702,7 +705,7 @@ open class SSH : AbsTransport {
         }
         if (holder.pubkey?.confirmation == true) {
             suspend fun requestApproval(): Boolean = bridge?.promptManager?.requestBooleanPrompt(
-                null,
+                loginPrompt,
                 manager?.res?.getString(R.string.prompt_allow_agent_to_use_key, holder.pubkey?.nickname).orEmpty(),
             ) ?: false
             val approved = if (entry == null) {
@@ -740,16 +743,23 @@ open class SSH : AbsTransport {
         return AuthPublicKey(algorithm, pubkey.publicKey)
     }
 
-    private suspend fun signFido2Key(key: AuthPublicKey, data: ByteArray): ByteArray? {
+    // PIN entry and USB discovery finish before the actual key touch or NFC tap.
+    private val _fido2Peer = MutableStateFlow<String?>(null)
+    internal val fido2Peer = _fido2Peer.asStateFlow()
+
+    private suspend fun signFido2Key(key: AuthPublicKey, data: ByteArray, loginPrompt: String): ByteArray? {
         val pubkey = manager?.pubkeyRepository?.getAll()?.firstOrNull {
             it.isFido2 && it.publicKey.contentEquals(key.publicKeyBlob)
         } ?: return null
         return withContext((manager ?: return null).dispatchers.io) {
+            _fido2Peer.value = loginPrompt
             try {
                 handleFido2Key(pubkey)?.sign(data, key.algorithmName)
             } catch (e: IOException) {
                 bridge?.authenticationFailure = e.message
                 throw e
+            } finally {
+                _fido2Peer.value = null
             }
         }
     }
@@ -831,9 +841,9 @@ open class SSH : AbsTransport {
         return signatureProxy
     }
 
-    private fun getAuthenticationKey(pubkey: Pubkey): KeyPair? = try {
+    private fun getAuthenticationKey(pubkey: Pubkey, loginPrompt: String): KeyPair? = try {
         if (pubkey.isFido2) return null
-        getOrUnlockKey(pubkey)
+        getOrUnlockKey(pubkey, loginPrompt)
     } catch (e: LoginCancelled) {
         throw e
     } catch (e: CancellationException) {
@@ -844,7 +854,7 @@ open class SSH : AbsTransport {
         null
     }
 
-    private fun getOrUnlockKey(pubkey: Pubkey): KeyPair? {
+    private fun getOrUnlockKey(pubkey: Pubkey, loginPrompt: String): KeyPair? {
         if (manager?.isKeyLoaded(pubkey.nickname) == true) {
             Timber.d("Found unlocked key '%s' already in-memory", pubkey.nickname)
             return manager?.getKey(pubkey.nickname)
@@ -861,7 +871,7 @@ open class SSH : AbsTransport {
 
             bridge?.outputLine(manager?.res?.getString(R.string.terminal_auth_biometric, pubkey.nickname))
 
-            val biometricSuccess = bridge?.requestBiometricAuth(pubkey.nickname, keystoreAlias) ?: false
+            val biometricSuccess = bridge?.requestBiometricAuth(pubkey.nickname, keystoreAlias, loginPrompt) ?: false
             if (!biometricSuccess) {
                 val message = String.format("Biometric authentication failed for key '%s'.", pubkey.nickname)
                 Timber.e(message)
@@ -917,7 +927,7 @@ open class SSH : AbsTransport {
         var password: String? = null
         if (pubkey.encrypted) {
             password = bridge?.requestStringPrompt(
-                null,
+                loginPrompt,
                 manager?.res?.getString(R.string.prompt_pubkey_password, pubkey.nickname),
                 true,
             )
@@ -1111,8 +1121,9 @@ open class SSH : AbsTransport {
         val authBannerSourceName = jumpHost.authBannerSourceName()
         try {
             val username = jumpHost.username.ifEmpty {
-                requestLoginPrompt(null, manager?.res?.getString(R.string.prompt_username), false)
+                requestLoginPrompt(jumpHost.loginPrompt(jump = true), manager?.res?.getString(R.string.prompt_username), false)
             }
+            val loginPrompt = jumpHost.loginPrompt(jump = true, login = username)
             repeat(AUTH_TRIES) { attempt ->
                 val credentialMethods = mutableSetOf<String>()
                 val result = jumpClient.authenticate(
@@ -1149,7 +1160,7 @@ open class SSH : AbsTransport {
                                     pivKey = pivAuthenticationKey(pubkey)
                                     pivKey?.let { keys.addAll(it.offers) }
                                 } else if (pubkey != null) {
-                                    val pair = getAuthenticationKey(pubkey)
+                                    val pair = getAuthenticationKey(pubkey, loginPrompt)
                                     if (pair != null) {
                                         uncachedKey = uncachedAuthenticationKey(pubkey, pair)
                                         try {
@@ -1166,11 +1177,11 @@ open class SSH : AbsTransport {
                         }
 
                         override suspend fun onSignatureRequest(key: AuthPublicKey, dataToSign: ByteArray): ByteArray? {
-                            if (key.algorithmName.startsWith("sk-")) return signFido2Key(key, dataToSign)
+                            if (key.algorithmName.startsWith("sk-")) return signFido2Key(key, dataToSign, loginPrompt)
                             pivKey?.takeIf { key in it.offers }?.let {
                                 return requestPivSignature(it, jumpHost, username, dataToSign, key.algorithmName)
                             }
-                            val keyPair = confirmedAuthenticationKey(jumpClient, key, uncachedKey) ?: return null
+                            val keyPair = confirmedAuthenticationKey(jumpClient, key, loginPrompt, uncachedKey) ?: return null
                             return try {
                                 SshSigning.signWithKeyPair(key.algorithmName, keyPair, dataToSign)
                             } catch (e: Exception) {
@@ -1194,7 +1205,7 @@ open class SSH : AbsTransport {
                                     return@map savedPassword
                                 }
                             }
-                            val promptPrefix = manager?.res?.getString(R.string.terminal_jump_prompt, jumpHost.nickname) ?: ""
+                            val promptPrefix = manager?.res?.getString(R.string.terminal_jump_prompt, jumpHost.loginAddress(username)) ?: ""
                             requestLoginPrompt(
                                 instruction,
                                 "$promptPrefix ${prompt.text}",
@@ -1210,7 +1221,7 @@ open class SSH : AbsTransport {
                                 return savedPassword
                             }
 
-                            val passwordPrompt = manager?.res?.getString(R.string.terminal_jump_password, jumpHost.nickname)
+                            val passwordPrompt = manager?.res?.getString(R.string.terminal_jump_password, jumpHost.loginAddress(username))
                             return requestLoginPrompt(null, passwordPrompt, true)
                         }
 

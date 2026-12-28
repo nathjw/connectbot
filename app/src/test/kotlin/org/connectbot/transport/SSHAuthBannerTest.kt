@@ -19,11 +19,7 @@ package org.connectbot.transport
 
 import org.connectbot.service.TerminalBridge
 import org.junit.Test
-import org.mockito.ArgumentMatchers.any
-import org.mockito.ArgumentMatchers.anyList
-import org.mockito.ArgumentMatchers.anyString
 import org.mockito.Mockito.mock
-import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.verifyNoInteractions
 
@@ -71,7 +67,7 @@ class SSHAuthBannerTest {
     }
 
     @Test
-    fun handleAuthBanner_withoutUrl_doesNotEnqueueAuthBanner() {
+    fun handleAuthBanner_withoutUrl_enqueuesPlainTextWithItsSource() {
         val bridge = mock(TerminalBridge::class.java)
         val ssh = SSH().apply {
             setBridge(bridge)
@@ -79,11 +75,6 @@ class SSHAuthBannerTest {
 
         ssh.handleAuthBanner("target", "Authentication will continue.", null)
 
-        verify(bridge, never()).enqueueAuthBanner(
-            anyString(),
-            anyString(),
-            anyList(),
-            any(),
-        )
+        verify(bridge).enqueueAuthBanner("target", "Authentication will continue.", emptyList(), null)
     }
 }

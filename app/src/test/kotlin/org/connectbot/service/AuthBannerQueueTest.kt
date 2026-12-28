@@ -22,12 +22,13 @@ import org.junit.Test
 
 class AuthBannerQueueTest {
     @Test
-    fun enqueue_withEmptyUrls_ignoresBanner() {
+    fun enqueue_withEmptyUrls_preservesPlainText() {
         val queue = AuthBannerQueue()
 
         queue.enqueue("host", "message", emptyList(), "en")
 
-        assertThat(queue.authBanners.value).isEmpty()
+        assertThat(queue.authBanners.value.single().message).isEqualTo("message")
+        assertThat(queue.authBanners.value.single().urls).isEmpty()
     }
 
     @Test

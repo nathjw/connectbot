@@ -30,7 +30,6 @@ import android.graphics.Canvas
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
-import androidx.activity.ComponentDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +47,7 @@ import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -80,6 +80,10 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -87,10 +91,13 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import org.connectbot.data.EntityIds
+import org.connectbot.data.HostRepository
 import org.connectbot.data.SyncCustomApp
 import org.connectbot.data.SyncCustomApps
 import org.connectbot.data.SyncCustomAppsReader
+import org.connectbot.data.entity.Fido2Transport
 import org.connectbot.data.entity.Host
+import org.connectbot.data.entity.KnownHost
 import org.connectbot.data.keyboard.KeyboardItem
 import org.connectbot.data.keyboard.KeyboardLayout
 import org.connectbot.data.keyboard.KeyboardRepository
@@ -99,16 +106,23 @@ import org.connectbot.data.keyboard.VolumeKeyAction
 import org.connectbot.data.migration.migrateVolumeKeys
 import org.connectbot.di.CoroutineDispatchers
 import org.connectbot.fido2.Fido2Manager
+import org.connectbot.service.AuthBannerQueue
 import org.connectbot.service.CustomAppsSession
+import org.connectbot.service.DisconnectAction
+import org.connectbot.service.DisconnectPolicy
 import org.connectbot.service.DisconnectReason
 import org.connectbot.service.ModifierLevel
 import org.connectbot.service.ModifierState
 import org.connectbot.service.PromptManager
 import org.connectbot.service.PromptRequest
+import org.connectbot.service.SessionAttention
 import org.connectbot.service.TerminalBridge
 import org.connectbot.service.TerminalEmulatorKeyDispatcher
 import org.connectbot.service.TerminalKeyListener
 import org.connectbot.service.TerminalManager
+import org.connectbot.sshlib.KeyFingerprint
+import org.connectbot.sshlib.PublicKey
+import org.connectbot.sshlib.SshClient
 import org.connectbot.terminal.DelKeyMode
 import org.connectbot.terminal.ProgressState
 import org.connectbot.terminal.TerminalDimensions
@@ -121,6 +135,7 @@ import org.connectbot.transport.Claim
 import org.connectbot.transport.CustomAppsResult
 import org.connectbot.transport.CustomAppsSource
 import org.connectbot.transport.ManagedApps
+import org.connectbot.transport.SSH
 import org.connectbot.transport.StartResult
 import org.connectbot.ui.LocalTerminalManager
 import org.connectbot.ui.navigation.navigateToConsole
@@ -128,7 +143,7 @@ import org.connectbot.ui.navigation.safePopBackStack
 import org.connectbot.ui.screens.console.ConsoleScreen
 import org.connectbot.ui.screens.console.ConsoleUiState
 import org.connectbot.ui.screens.console.ConsoleViewModel
-import org.connectbot.ui.screens.console.CustomAppsSheet
+import org.connectbot.ui.screens.console.CustomAppsScreen
 import org.connectbot.ui.screens.console.FontSizeNotice
 import org.connectbot.ui.screens.console.SessionPickerDialog
 import org.connectbot.ui.theme.ConnectBotTheme
@@ -144,7 +159,10 @@ import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
+import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -244,47 +262,398 @@ class ConsoleScreenTest {
         }
     }
 
-    private fun openShortcutConsole(profileId: UUID? = null, prompts: PromptManager = PromptManager(), apps: CustomAppsSession? = null): TerminalBridge {
+    private fun consoleBridge(host: Host, prompts: PromptManager = PromptManager(), connecting: Boolean = false): TerminalBridge {
         val emulator = TerminalEmulatorFactory.create()
         val keyHandler = TerminalKeyListener(TerminalEmulatorKeyDispatcher(emulator))
         val bridge = mockTerminalBridge()
-        val host = Host(id = UUID(0, 1), nickname = if (apps == null) "Volume bindings" else "spark-01", profileId = profileId)
         `when`(bridge.host).thenReturn(host)
-        `when`(bridge.isSessionOpen).thenReturn(true)
+        `when`(bridge.isSessionOpen).thenReturn(!connecting)
+        `when`(bridge.isConnecting).thenReturn(connecting)
+        `when`(bridge.sessionAttention).thenReturn(SessionAttention())
         `when`(bridge.terminalEmulator).thenReturn(emulator)
         `when`(bridge.fontSizeFlow).thenReturn(MutableStateFlow(14f))
         `when`(bridge.fontWeightFlow).thenReturn(MutableStateFlow(TerminalFontWeight.NORMAL))
-        `when`(bridge.activeProfile).thenReturn(MutableStateFlow(profileId?.let { TerminalBridge.ActiveProfile(it, it) }))
+        `when`(bridge.activeProfile).thenReturn(MutableStateFlow(host.profileId?.let { TerminalBridge.ActiveProfile(it, it) }))
         `when`(bridge.delKeyModeFlow).thenReturn(MutableStateFlow(DelKeyMode.Delete))
         `when`(bridge.transportMessages).thenReturn(MutableSharedFlow())
         `when`(bridge.keyboardErrors).thenReturn(MutableSharedFlow())
         `when`(bridge.promptManager).thenReturn(prompts)
         `when`(bridge.keyHandler).thenReturn(keyHandler)
-        val viewModel = mock(ConsoleViewModel::class.java)
-        `when`(viewModel.uiState).thenReturn(MutableStateFlow(ConsoleUiState(bridges = listOf(bridge), isLoading = false)))
-        `when`(viewModel.networkStatusMessages).thenReturn(MutableSharedFlow())
-        if (apps != null) {
-            `when`(viewModel.customApps(bridge)).thenReturn(MutableStateFlow(apps))
-            `when`(bridge.canFowardPorts()).thenReturn(true)
-        }
-        setContent(mockConsoleViewModel = viewModel)
-        navigateToConsoleScreen(host.id)
-        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
         return bridge
     }
 
-    private fun captureSheet(name: String) {
+    private fun showBridges(
+        vararg bridges: TerminalBridge,
+        manager: TerminalManager? = null,
+        configure: (ConsoleViewModel) -> Unit = {},
+    ) {
+        val state = MutableStateFlow(ConsoleUiState(bridges = bridges.toList(), isLoading = false))
+        val viewModel = mock(ConsoleViewModel::class.java)
+        `when`(viewModel.uiState).thenReturn(state)
+        `when`(viewModel.networkStatusMessages).thenReturn(MutableSharedFlow())
+        for (index in bridges.indices) {
+            doAnswer { state.value = state.value.copy(currentBridgeIndex = index) }.`when`(viewModel).selectBridge(index)
+        }
+        configure(viewModel)
+        setContent(mockTerminalManager = manager, mockConsoleViewModel = viewModel)
+        navigateToConsoleScreen(bridges.first().host.id)
+        composeTestRule.waitForIdle()
+    }
+
+    private fun openShortcutConsole(
+        profileId: UUID? = null,
+        prompts: PromptManager = PromptManager(),
+        apps: CustomAppsSession? = null,
+        sessions: MutableStateFlow<CustomAppsSession?> = MutableStateFlow(apps),
+    ): TerminalBridge {
+        val host = Host(id = UUID(0, 1), nickname = if (apps == null) "Volume bindings" else "spark-01", profileId = profileId)
+        val bridge = consoleBridge(host, prompts)
+        showBridges(bridge) { viewModel ->
+            if (sessions.value != null) {
+                `when`(viewModel.customApps(bridge)).thenReturn(sessions)
+                `when`(bridge.canFowardPorts()).thenReturn(true)
+            }
+        }
+        if (sessions.value == null) composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        return bridge
+    }
+
+    @Test
+    @Config(qualifiers = "w390dp-h844dp-xhdpi")
+    fun loginShowsChangedKeyWarningAndActualHostBeforeApproval() = runBlocking {
+        val host = Host(nickname = "Work", hostname = "spark.example.org")
+        val prompts = PromptManager()
+        val bridge = consoleBridge(host, prompts, connecting = true)
+        val manager = mock(TerminalManager::class.java)
+        val repository = mock(HostRepository::class.java)
+        val key = PublicKey("ssh-ed25519", byteArrayOf(1, 2, 3, 4))
+        val known = KnownHost(hostId = host.id, hostname = host.hostname, port = host.port, hostKeyAlgo = key.type, hostKey = byteArrayOf(9))
+        `when`(manager.res).thenReturn(composeTestRule.activity.resources)
+        `when`(manager.hostRepository).thenReturn(repository)
+        `when`(repository.getKnownHostsForHostBlocking(host.id)).thenReturn(listOf(known))
+        showBridges(bridge)
+        val verifier = SSH(host, bridge, manager).ConnectBotHostKeyVerifier()
+        val verification = async(Dispatchers.IO) { verifier.verify(key) }
+        try {
+            composeTestRule.waitUntil(5000) { prompts.promptState.value != null }
+            composeTestRule.onNodeWithTag("terminal").assertDoesNotExist()
+            composeTestRule.onNodeWithText("IDENTIFICATION HAS CHANGED", substring = true).assertIsDisplayed()
+            composeTestRule.onNodeWithText(host.hostname, substring = true).assertIsDisplayed()
+            composeTestRule.onNodeWithText(KeyFingerprint.sha256(key.encoded), substring = true).assertIsDisplayed()
+            verify(repository, never()).saveKnownHostBlocking(host, host.hostname, host.port, key.type, key.encoded)
+            composeTestRule.onNodeWithText("Yes").performClick()
+            assertTrue(verification.await())
+        } finally {
+            prompts.cancelPrompt()
+        }
+        verify(repository).saveKnownHostBlocking(host, host.hostname, host.port, key.type, key.encoded)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w390dp-h844dp-xhdpi")
+    fun loginIdentifiesEachHopEvenWithTheSameNickname() = runBlocking {
+        val jump = Host(nickname = "Work", hostname = "gateway.example", port = 2222)
+        val destination = Host(nickname = "Work", hostname = "spark.example", jumpHostId = jump.id)
+        val prompts = PromptManager()
+        val bridge = consoleBridge(destination, prompts, connecting = true)
+        val manager = mock(TerminalManager::class.java)
+        `when`(manager.res).thenReturn(composeTestRule.activity.resources)
+        val ssh = SSH(destination, bridge, manager)
+        showBridges(bridge)
+
+        suspend fun checkPrompt(label: String, capture: String, login: suspend () -> Unit) {
+            val pending = async(start = CoroutineStart.UNDISPATCHED) { login() }
+            try {
+                composeTestRule.onNodeWithTag("terminal").assertDoesNotExist()
+                composeTestRule.onNodeWithText(label).assertIsDisplayed()
+                composeTestRule.onNodeWithText("Username:").assertIsDisplayed()
+                captureApps(capture)
+            } finally {
+                pending.cancelAndJoin()
+                prompts.cancelPrompt()
+            }
+        }
+
+        checkPrompt("Jump host · gateway.example:2222", "jump-username") { ssh.authenticateJumpHost(mock(SshClient::class.java), jump) }
+        checkPrompt("Destination · spark.example", "target-username") { ssh.authenticate() }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w390dp-h844dp-xhdpi")
+    fun loginShowsTheFido2PeerThroughPinUsbTouchAndNfcTap() = runBlocking<Unit> {
+        val prompts = mock(PromptManager::class.java)
+        val prompt = MutableStateFlow<PromptRequest?>(null)
+        `when`(prompts.promptState).thenReturn(prompt)
+        val bridge = consoleBridge(Host(nickname = "Work", hostname = "spark.example"), prompts, connecting = true)
+        val ssh = mock(SSH::class.java)
+        val peer = MutableStateFlow<String?>(null)
+        `when`(ssh.fido2Peer).thenReturn(peer)
+        `when`(bridge.transport).thenReturn(ssh)
+        val nfc = MutableStateFlow(false)
+        val signing = MutableStateFlow<Fido2Manager.SigningRequest?>(null)
+        `when`(bridge.fido2Manager.awaitFreshUsbConnection()).thenReturn(true)
+        `when`(bridge.fido2Manager.waitingForNfcSigning).thenReturn(nfc)
+        `when`(bridge.fido2Manager.signingRequest).thenReturn(signing)
+        showBridges(bridge)
+
+        val gateway = "Jump host · operator@gateway.example:2222"
+        val target = "Destination · user@spark.example"
+        fun checkPin(label: String) {
+            composeTestRule.runOnIdle {
+                signing.value = null
+                peer.value = label
+                prompt.value = PromptRequest.Fido2PinPrompt("Work key", null)
+            }
+            composeTestRule.onNodeWithText(composeTestRule.activity.getString(R.string.fido2_pin_title)).assertIsDisplayed()
+            composeTestRule.onNodeWithText(label).assertIsDisplayed()
+            composeTestRule.onNodeWithText("Work").assertDoesNotExist()
+        }
+
+        checkPin(gateway)
+        captureApps("jump-fido2-pin")
+        composeTestRule.runOnIdle { prompt.value = PromptRequest.Fido2ConnectPrompt("Work key", byteArrayOf(1), Fido2Transport.USB) }
+        composeTestRule.onNodeWithText(composeTestRule.activity.getString(R.string.fido2_connect_title)).assertIsDisplayed()
+        composeTestRule.onNodeWithText(gateway).assertIsDisplayed()
+        composeTestRule.runOnIdle {
+            prompt.value = null
+            signing.value = Fido2Manager.SigningRequest(bridge)
+        }
+        composeTestRule.onNodeWithText(composeTestRule.activity.getString(R.string.fido2_usb_touch)).assertIsDisplayed()
+        composeTestRule.onNodeWithText(gateway).assertIsDisplayed()
+        captureApps("jump-fido2-usb")
+
+        checkPin(target)
+        composeTestRule.onNodeWithText(gateway).assertDoesNotExist()
+        composeTestRule.runOnIdle {
+            prompt.value = null
+            signing.value = Fido2Manager.SigningRequest(bridge)
+            nfc.value = true
+        }
+        composeTestRule.onNodeWithText(composeTestRule.activity.getString(R.string.fido2_nfc_tap_title)).assertIsDisplayed()
+        composeTestRule.onNodeWithText(target).assertIsDisplayed()
+        captureApps("target-fido2-nfc")
+        composeTestRule.runOnIdle {
+            nfc.value = false
+            signing.value = null
+            peer.value = null
+        }
+        composeTestRule.onNodeWithText(target).assertDoesNotExist()
+        composeTestRule.onNodeWithText("Work").assertIsDisplayed()
+        verify(bridge.fido2Manager).awaitFreshUsbConnection()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w320dp-h240dp-xhdpi")
+    fun loginKeepsFido2PeerVisibleWhileScrollingThePinPromptWithoutAShell() = runBlocking {
+        val prompts = PromptManager()
+        val bridge = consoleBridge(Host(nickname = "Work", wantSession = false), prompts, connecting = true)
+        val ssh = mock(SSH::class.java)
+        val peer = "Jump host · operator@gateway.example:2222"
+        `when`(ssh.fido2Peer).thenReturn(MutableStateFlow(peer))
+        `when`(bridge.transport).thenReturn(ssh)
+        val pending = async(start = CoroutineStart.UNDISPATCHED) { prompts.requestFido2Pin("Work key") }
+        try {
+            showBridges(bridge)
+            composeTestRule.onNodeWithText(composeTestRule.activity.getString(R.string.fido2_cancel)).performScrollTo().assertIsDisplayed()
+            composeTestRule.onNodeWithText(peer).assertIsDisplayed()
+            captureApps("jump-fido2-compact")
+        } finally {
+            prompts.cancelPrompt()
+            pending.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun loginShowsPlainBannerWithSourceWhileWaitingForAuthentication() {
+        val bridge = consoleBridge(Host(nickname = "Destination"), connecting = true)
+        val queue = AuthBannerQueue()
+        `when`(bridge.authBanners).thenReturn(queue.authBanners)
+        showBridges(bridge)
+        val message = "Approve sign-in on your other device."
+        queue.enqueue("Jump host", message, emptyList(), "en")
+        composeTestRule.onNodeWithTag("terminal").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Authentication message from Jump host").assertIsDisplayed()
+        composeTestRule.onNodeWithText(message).assertIsDisplayed()
+        queue.dismissFrom("Jump host")
+        composeTestRule.onNodeWithText(message).assertDoesNotExist()
+    }
+
+    @Test
+    fun customAppsOutputDuringDiscoverySurvivesSessionExit() {
+        val io = StandardTestDispatcher()
+        val host = Host(hostname = "spark")
+        val bridge = consoleBridge(host)
+        val pending = CompletableDeferred<CustomAppsResult>()
+        val apps = CustomAppsSession(composeTestRule.activity, CustomAppsSource(host) { pending.await() }, TestScope(io), CoroutineDispatchers(io, io, io))
+        val sessions = MutableStateFlow<CustomAppsSession?>(apps)
+        showBridges(bridge, manager = TerminalManager()) { viewModel ->
+            `when`(viewModel.customApps(bridge)).thenReturn(sessions)
+        }
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("Looking for apps…").assertIsDisplayed()
+        io.scheduler.runCurrent()
+        val attention = bridge.sessionAttention
+        attention.onOutput()
+        attention.onEnded(DisconnectReason.SESSION_EXIT)
+        assertEquals(
+            DisconnectAction.ShowReconnectOverlay,
+            DisconnectPolicy.decide(DisconnectReason.SESSION_EXIT, host.quickDisconnect, host.stayConnected, attention.snapshot().unreadOutput),
+        )
+        `when`(bridge.isDisconnected).thenReturn(true)
+        `when`(bridge.disconnectReason).thenReturn(DisconnectReason.SESSION_EXIT)
+        apps.close()
+        sessions.value = null
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Reconnect").assertIsDisplayed()
+        assertFalse(attention.snapshot().unreadOutput)
+    }
+
+    @Test
+    @Config(qualifiers = "w390dp-h844dp-xhdpi-qwerty")
+    fun customAppsRememberTerminalAndScrollAcrossSessionPickerSwitches() {
+        val io = StandardTestDispatcher()
+        val first = consoleBridge(Host(nickname = "A", hostname = "spark"))
+        val second = consoleBridge(Host(nickname = "B", hostname = "other"))
+        val entries = List(30) { SyncCustomApp("$it", "App $it", 8000 + it, true, true, false, "/") }
+        val source = CustomAppsSource(first.host) { CustomAppsResult.Visible(entries) }
+        val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
+        io.scheduler.runCurrent()
+        val sessions = MutableStateFlow<CustomAppsSession?>(apps)
+        `when`(first.customApps).thenReturn(sessions)
+        `when`(second.customApps).thenReturn(MutableStateFlow(null))
+        showBridges(first, second, manager = TerminalManager()) { viewModel ->
+            `when`(viewModel.customApps(first)).thenReturn(sessions)
+        }
+        io.scheduler.runCurrent()
+        composeTestRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("App 25"))
+        composeTestRule.onNodeWithText("Terminal").performClick()
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        first.sessionAttention.onOutput()
+        assertFalse(first.sessionAttention.snapshot().unreadOutput)
+        for (nickname in listOf("B", "A")) {
+            composeTestRule.onNodeWithContentDescription("Switch session").performClick()
+            composeTestRule.onNodeWithText(nickname).performClick()
+            composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        }
+        composeTestRule.onNodeWithContentDescription("Custom Apps").performClick()
+        composeTestRule.onNodeWithText("App 25").assertIsDisplayed()
+        first.sessionAttention.onOutput()
+        assertTrue(first.sessionAttention.snapshot().unreadOutput)
+        apps.close()
+    }
+
+    private fun captureApps(name: String) {
         val directory = System.getenv("CONNECTBOT_SCREENSHOT_DIR") ?: return
         val image = composeTestRule.runOnIdle {
             val console = composeTestRule.activity.window.decorView
-            val sheet = requireNotNull(ShadowDialog.getShownDialogs().last { it.isShowing }.window).decorView
             Bitmap.createBitmap(console.width, console.height, Bitmap.Config.ARGB_8888).also {
                 val canvas = Canvas(it)
                 console.draw(canvas)
-                sheet.draw(canvas)
+                ShadowDialog.getShownDialogs().lastOrNull { dialog -> dialog.isShowing }?.window?.decorView?.let { dialog ->
+                    canvas.drawColor(0x66000000)
+                    canvas.translate((console.width - dialog.width) / 2f, (console.height - dialog.height) / 2f)
+                    dialog.draw(canvas)
+                }
             }
         }
         File(directory, "$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w390dp-h844dp-night-xhdpi-qwerty")
+    fun customAppsLandFirstAndTerminalRoundTripReusesTheSession() {
+        val io = StandardTestDispatcher()
+        val entries = listOf(
+            SyncCustomApp("2", "JupyterLab", 8888, true, true, false, "/lab"),
+            SyncCustomApp("1", "Open WebUI", 8080, true, true, false, "/"),
+            SyncCustomApp("3", "Model API", 8000, true, false, false, "/"),
+            SyncCustomApp("4", "Metrics", 9090, true, false, false, "/"),
+            SyncCustomApp("5", "Training shell", 2222, true, false, true, "/"),
+        )
+        var reads = 0
+        val tunnels = AppTunnelSource({ setOf(8888, 8000) }) { _, _ -> error("Unexpected automatic connection") }
+        val source = CustomAppsSource(Host(username = "dev", hostname = "spark-01"), tunnels) {
+            reads++
+            CustomAppsResult.Visible(entries)
+        }
+        val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
+        openShortcutConsole(apps = apps)
+        composeTestRule.onNodeWithTag("terminal").assertDoesNotExist()
+        io.scheduler.runCurrent()
+        composeTestRule.waitForIdle()
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("JupyterLab").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Open apps first on this host").assertIsOn()
+        composeTestRule.onNodeWithTag("terminal").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("terminal_keyboard").assertDoesNotExist()
+        captureApps("apps-first")
+        composeTestRule.onNodeWithText("Terminal").assertHeightIsAtLeast(48.dp).performClick()
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Custom Apps").performClick()
+        composeTestRule.onNodeWithText("JupyterLab").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Back").performClick()
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        assertEquals(1, reads)
+        apps.close()
+    }
+
+    @Test
+    fun customAppsRecheckTheSameHostAfterReconnectAndHonourItsPreference() {
+        val io = StandardTestDispatcher()
+        val host = Host(username = "dev", hostname = "spark")
+        var reads = 0
+        fun session() = CustomAppsSession(
+            composeTestRule.activity,
+            CustomAppsSource(host) {
+                reads++
+                CustomAppsResult.Visible(listOf(SyncCustomApp("1", "App $reads", 8000, true, true, false, "/")))
+            },
+            TestScope(io),
+            CoroutineDispatchers(io, io, io),
+        ).also { io.scheduler.runCurrent() }
+        val sessions = MutableStateFlow<CustomAppsSession?>(session())
+        openShortcutConsole(sessions = sessions)
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("App 1").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Terminal").performClick()
+
+        fun reconnect() {
+            sessions.value?.close()
+            sessions.value = session()
+            composeTestRule.waitForIdle()
+            io.scheduler.runCurrent()
+        }
+        reconnect()
+        composeTestRule.onNodeWithText("App 1").assertDoesNotExist()
+        composeTestRule.onNodeWithText("App 2").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Open apps first on this host").performClick()
+        reconnect()
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        assertEquals(2, reads)
+        sessions.value?.close()
+    }
+
+    @Test
+    fun customAppsSlowReadCannotTakeOverAfterSelectingTerminal() {
+        val io = StandardTestDispatcher()
+        val pending = CompletableDeferred<CustomAppsResult>()
+        val source = CustomAppsSource(Host(username = "dev", hostname = "spark")) { pending.await() }
+        val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
+        io.scheduler.runCurrent()
+        openShortcutConsole(apps = apps)
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("Terminal").performClick()
+        pending.complete(CustomAppsResult.Visible(listOf(SyncCustomApp("1", "Notebook", 8090, true, true, false, "/"))))
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Notebook").assertDoesNotExist()
+        composeTestRule.onNodeWithContentDescription("Custom Apps").performClick()
+        composeTestRule.onNodeWithText("Notebook").assertIsDisplayed()
+        apps.close()
     }
 
     @Test
@@ -300,34 +669,35 @@ class ConsoleScreenTest {
         val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
         io.scheduler.runCurrent()
         openShortcutConsole(apps = apps)
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
         composeTestRule.runOnIdle { composeTestRule.activity.window.decorView.requestFocusFromTouch() }
         composeTestRule.onNodeWithTag("title_bar_text_input").performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
         composeTestRule.onNodeWithContentDescription("Custom Apps").assertDoesNotExist()
         composeTestRule.onNodeWithContentDescription("More options").performClick()
         composeTestRule.onNodeWithText("Custom Apps").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
-        composeTestRule.onNodeWithContentDescription("Refresh apps").assertIsNotEnabled()
-        io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("No apps yet").assertIsDisplayed()
         composeTestRule.onNodeWithText("dev@spark-01").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Load on connect").assertIsOff().assertHeightIsAtLeast(48.dp)
-        captureSheet("first-use")
+        composeTestRule.onNodeWithText("Open apps first on this host").assertIsOn().assertHeightIsAtLeast(48.dp)
+        captureApps("first-use")
         composeTestRule.onNodeWithText("Refresh apps").performClick()
+        composeTestRule.onNodeWithContentDescription("Refresh apps").assertIsNotEnabled()
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("Access denied").assertIsDisplayed()
-        captureSheet("access-denied")
+        captureApps("access-denied")
         composeTestRule.onNodeWithText("Try again").performClick()
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("Example service").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Port 8080").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Port 8080").assertIsDisplayed()
         composeTestRule.onNodeWithText("Interactive").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Load on connect").performClick().assertIsOn()
-        captureSheet("populated")
+        composeTestRule.onNodeWithText("Open apps first on this host").performClick().assertIsOff()
+        captureApps("populated")
         composeTestRule.onNodeWithText("Training shell").assertHeightIsAtLeast(48.dp).performClick()
         composeTestRule.onNodeWithText("/lab").assertIsDisplayed()
-        composeTestRule.runOnIdle { (ShadowDialog.getLatestDialog() as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
+        composeTestRule.runOnIdle { composeTestRule.activity.onBackPressedDispatcher.onBackPressed() }
         composeTestRule.onNodeWithText("Example service").assertIsDisplayed()
-        composeTestRule.runOnIdle { (ShadowDialog.getLatestDialog() as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
-        composeTestRule.onNodeWithContentDescription("Close Custom Apps").assertDoesNotExist()
+        composeTestRule.runOnIdle { composeTestRule.activity.onBackPressedDispatcher.onBackPressed() }
+        composeTestRule.onNodeWithText("Custom Apps").assertDoesNotExist()
         composeTestRule.onNodeWithTag("terminal").assertIsDisplayed().assertIsFocused()
         composeTestRule.onNodeWithContentDescription("Custom Apps").performClick()
         composeTestRule.onNodeWithText("Example service").assertIsDisplayed()
@@ -356,13 +726,13 @@ class ConsoleScreenTest {
         )
         io.scheduler.runCurrent()
         openShortcutConsole(apps = apps)
-        composeTestRule.onNodeWithContentDescription("More options").performClick()
-        composeTestRule.onNodeWithText("Custom Apps").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("terminal").assertDoesNotExist()
         io.scheduler.runCurrent()
+        composeTestRule.onNodeWithTag("terminal").assertDoesNotExist()
         composeTestRule.onNodeWithText("Open").assertIsDisplayed()
         composeTestRule.onNodeWithText("Connect").assertIsDisplayed()
         composeTestRule.onNodeWithText("Unverified").assertIsDisplayed()
-        captureSheet("services")
+        captureApps("services")
         composeTestRule.onNodeWithText("Review").performClick()
         composeTestRule.onNodeWithText("127.0.0.1:8070").assertIsDisplayed()
         composeTestRule.onNodeWithText("Cancel").performClick()
@@ -375,17 +745,17 @@ class ConsoleScreenTest {
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("127.0.0.1:47892").assertIsDisplayed()
         composeTestRule.onNodeWithText("127.0.0.1:8070").assertIsDisplayed()
-        captureSheet("mapping")
-        composeTestRule.onNodeWithText("Copy").performClick()
+        captureApps("mapping")
+        composeTestRule.onNodeWithContentDescription("Copy").performClick()
         io.scheduler.runCurrent()
         composeTestRule.runOnIdle {
             val clipboard = composeTestRule.activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             assertEquals("127.0.0.1:47892", clipboard.primaryClip?.getItemAt(0)?.text.toString())
         }
-        composeTestRule.runOnIdle { (ShadowDialog.getShownDialogs().last { it.isShowing } as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
+        composeTestRule.runOnIdle { composeTestRule.activity.onBackPressedDispatcher.onBackPressed() }
         composeTestRule.onNodeWithText("Connected").assertIsDisplayed()
         composeTestRule.onNodeWithText("Unverified").assertIsDisplayed()
-        captureSheet("connected")
+        captureApps("connected")
         composeTestRule.onNodeWithText("Metrics").performClick()
         composeTestRule.onNodeWithText("Close tunnel").performClick()
         io.scheduler.runCurrent()
@@ -442,31 +812,31 @@ class ConsoleScreenTest {
         val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
         apps.open()
         io.scheduler.runCurrent()
-        composeTestRule.setContent { ConnectBotTheme { CustomAppsSheet(apps, openBrowser = browser::add) {} } }
+        composeTestRule.setContent { ConnectBotTheme { CustomAppsScreen(apps, openBrowser = browser::add) {} } }
         fun click(text: String) = composeTestRule.onNodeWithText(text).performClick()
         click("Start")
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("Complete").assertIsDisplayed()
         assertTrue(browser.isEmpty())
-        captureSheet("jobs")
+        captureApps("jobs")
         click("Start")
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("This attempt didn’t start.", substring = true).assertIsDisplayed()
         composeTestRule.onNodeWithText("Complete").assertIsDisplayed()
         assertEquals(1, starts)
-        captureSheet("refused-rerun")
+        captureApps("refused-rerun")
         click("Launch")
         composeTestRule.onNodeWithText("Starting…").assertIsDisplayed()
         io.scheduler.runCurrent()
-        captureSheet("starting")
+        captureApps("starting")
         io.scheduler.advanceTimeBy(30_001)
-        captureSheet("slow")
+        captureApps("slow")
         ready = true
         click("Check again")
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("Unverified service").assertIsDisplayed()
         assertTrue(browser.isEmpty())
-        captureSheet("ownership-review")
+        captureApps("ownership-review")
         click("Cancel")
         ownershipVerified = true
         click("Open")
@@ -475,11 +845,11 @@ class ConsoleScreenTest {
         assertEquals(2, starts)
         click("Web viewer")
         composeTestRule.onNodeWithText("Close tunnel").assertIsDisplayed()
-        captureSheet("details")
+        captureApps("details")
         click("Stop on host")
         composeTestRule.onNodeWithText("Stop Web viewer on the host?").assertIsDisplayed()
         composeTestRule.onNodeWithText("including desktop users", substring = true).assertIsDisplayed()
-        captureSheet("confirm")
+        captureApps("confirm")
         click("Cancel")
         assertEquals(0, stops)
         click("Stop on host")
@@ -490,7 +860,7 @@ class ConsoleScreenTest {
         click("Launch")
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("Port changed from 8080 to 8081.").assertIsDisplayed()
-        captureSheet("changed")
+        captureApps("changed")
         assertEquals(2, starts)
         apps.close()
     }
@@ -515,7 +885,7 @@ class ConsoleScreenTest {
         apps.open()
         io.scheduler.runCurrent()
         composeTestRule.setContent {
-            ConnectBotTheme { CustomAppsSheet(apps, isCurrent = { current }, openBrowser = launches::add) {} }
+            ConnectBotTheme { CustomAppsScreen(apps, isCurrent = { current }, openBrowser = launches::add) {} }
         }
         composeTestRule.onNodeWithText("Open").performClick()
         io.scheduler.runCurrent()
@@ -546,7 +916,7 @@ class ConsoleScreenTest {
         )
         apps.open()
         io.scheduler.runCurrent()
-        composeTestRule.setContent { ConnectBotTheme { CustomAppsSheet(apps) {} } }
+        composeTestRule.setContent { ConnectBotTheme { CustomAppsScreen(apps) {} } }
         composeTestRule.onNodeWithText("Connect").performClick()
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithContentDescription("Back").performClick()
@@ -587,7 +957,7 @@ class ConsoleScreenTest {
         val visible = mutableStateOf(true)
         var current = true
         restoration.setContent {
-            if (visible.value) ConnectBotTheme { CustomAppsSheet(apps, isCurrent = { current }, openBrowser = launches::add) {} }
+            if (visible.value) ConnectBotTheme { CustomAppsScreen(apps, isCurrent = { current }, openBrowser = launches::add) {} }
         }
         composeTestRule.onNodeWithText("Open").performClick()
         io.scheduler.runCurrent()
@@ -624,7 +994,7 @@ class ConsoleScreenTest {
         apps.open()
         io.scheduler.runCurrent()
         val restoration = StateRestorationTester(composeTestRule)
-        restoration.setContent { ConnectBotTheme { CustomAppsSheet(apps) {} } }
+        restoration.setContent { ConnectBotTheme { CustomAppsScreen(apps) {} } }
         composeTestRule.onNodeWithText("Example service").performClick()
         composeTestRule.onNodeWithText("/lab").assertIsDisplayed()
         restoration.emulateSavedInstanceStateRestore()
@@ -648,34 +1018,34 @@ class ConsoleScreenTest {
         val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
         apps.open()
         io.scheduler.runCurrent()
-        composeTestRule.setContent { ConnectBotTheme { CustomAppsSheet(apps) {} } }
+        composeTestRule.setContent { ConnectBotTheme { CustomAppsScreen(apps) {} } }
         val shortName = name.take(255) + "…"
-        composeTestRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Port 8080"))
-        composeTestRule.onNodeWithText("Port 8080", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        composeTestRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasContentDescription("Port 8080"))
+        composeTestRule.onNodeWithContentDescription("Port 8080", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithText(shortName).assertIsDisplayed().performClick()
         composeTestRule.onNodeWithText(shortName).assertIsDisplayed()
-        composeTestRule.onNodeWithText("Port 8080").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Port 8080").assertIsDisplayed()
         composeTestRule.onNodeWithText(path.take(256) + "…").performScrollTo().assertIsDisplayed()
         apps.close()
     }
 
     @Test
     @Config(qualifiers = "w320dp-h560dp-xhdpi", fontScale = 2f)
-    fun customAppsNarrowScreenKeepsOverflowAndListPosition() {
+    fun customAppsNarrowScreenKeepsListPosition() {
         val io = StandardTestDispatcher()
         val entries = List(30) { SyncCustomApp("$it", "App $it", 8000 + it, true, true, false, "/lab") }
         val source = CustomAppsSource(Host(username = "dev", hostname = "spark-01")) { CustomAppsResult.Visible(entries) }
         val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
         io.scheduler.runCurrent()
-        apps.setLoadOnConnect(true)
         openShortcutConsole(apps = apps)
-        composeTestRule.onNodeWithContentDescription("Custom Apps").assertDoesNotExist()
-        composeTestRule.onNodeWithContentDescription("More options").performClick()
-        composeTestRule.onNodeWithText("Custom Apps").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
         io.scheduler.runCurrent()
         composeTestRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("App 25"))
         composeTestRule.onNodeWithText("App 25").performClick()
-        composeTestRule.runOnIdle { (ShadowDialog.getLatestDialog() as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
+        composeTestRule.runOnIdle { composeTestRule.activity.onBackPressedDispatcher.onBackPressed() }
+        composeTestRule.onNodeWithText("App 25").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Terminal").performClick()
+        composeTestRule.onNodeWithContentDescription("Custom Apps").performClick()
         composeTestRule.onNodeWithText("App 25").assertIsDisplayed()
         apps.close()
     }
