@@ -71,15 +71,19 @@ class SSHAuthenticationTest {
     private suspend fun ssh(pubkeyId: UUID = HostConstants.PUBKEYID_ANY): SSH {
         `when`(manager.loadedKeypairs).thenReturn(loadedKeys)
         `when`(manager.pubkeyRepository).thenReturn(repository)
+        captureAuthentication(client, "alice")
+        return SSH(Host(username = "alice", hostname = "target.example", nickname = "target", pubkeyId = pubkeyId), bridge, manager).apply {
+            SSH::class.java.getDeclaredField("client").apply { isAccessible = true }.set(this, this@SSHAuthenticationTest.client)
+        }
+    }
+
+    private suspend fun captureAuthentication(client: SshClient, username: String) {
         val fallback = mock(AuthHandler::class.java)
-        `when`(client.authenticate(eq("alice") ?: "alice", any(AuthHandler::class.java) ?: fallback)).thenAnswer {
+        `when`(client.authenticate(eq(username) ?: username, any(AuthHandler::class.java) ?: fallback)).thenAnswer {
             handler = it.getArgument(1)
             beforeKeyRequest()
             offered.add(runBlocking { it.getArgument<AuthHandler>(1).onPublicKeysNeeded() })
             AuthResult.Failure(emptySet())
-        }
-        return SSH(Host(username = "alice", hostname = "target.example", nickname = "target", pubkeyId = pubkeyId), bridge, manager).apply {
-            SSH::class.java.getDeclaredField("client").apply { isAccessible = true }.set(this, this@SSHAuthenticationTest.client)
         }
     }
 
@@ -213,7 +217,8 @@ class SSHAuthenticationTest {
         `when`(repository.getByIdBlocking(pubkey.id)).thenReturn(pubkey)
         val prompts = mock(PromptManager::class.java)
         `when`(bridge.promptManager).thenReturn(prompts)
-        `when`(prompts.requestStringPrompt(null, null, true)).thenReturn("passphrase")
+        `when`(prompts.requestStringPrompt("alice@target.example", null, true)).thenReturn("passphrase")
+        `when`(prompts.requestStringPrompt("alice@jump.example", null, true)).thenReturn("passphrase")
         val transport = ssh(pubkey.id)
         val data = "authentication request".toByteArray()
 
@@ -237,9 +242,10 @@ class SSHAuthenticationTest {
 
         transport.authenticate()
         verifySignature()
-        transport.authenticateJumpHost(client, Host(username = "alice", pubkeyId = pubkey.id))
+        transport.authenticateJumpHost(client, Host(username = "alice", hostname = "jump.example", pubkeyId = pubkey.id))
         verifySignature()
-        verify(prompts, times(2)).requestStringPrompt(null, null, true)
+        verify(prompts).requestStringPrompt("alice@target.example", null, true)
+        verify(prompts).requestStringPrompt("alice@jump.example", null, true)
     }
 
     @Test
@@ -260,7 +266,8 @@ class SSHAuthenticationTest {
         `when`(resources.getString(R.string.prompt_allow_agent_to_use_key, pubkey.nickname))
             .thenReturn("Allow selected key?")
         `when`(bridge.promptManager).thenReturn(prompts)
-        `when`(prompts.requestBooleanPrompt(null, "Allow selected key?")).thenReturn(approved)
+        `when`(prompts.requestBooleanPrompt("alice@target.example", "Allow selected key?")).thenReturn(approved)
+        `when`(prompts.requestBooleanPrompt("alice@jump.example", "Allow selected key?")).thenReturn(approved)
         val transport = ssh(pubkey.id)
 
         suspend fun assertDecision() {
@@ -273,18 +280,18 @@ class SSHAuthenticationTest {
         }
 
         transport.authenticate()
-        verify(prompts, never()).requestBooleanPrompt(null, "Allow selected key?")
+        verify(prompts, never()).requestBooleanPrompt("alice@target.example", "Allow selected key?")
         assertDecision()
-        verify(prompts).requestBooleanPrompt(null, "Allow selected key?")
+        verify(prompts).requestBooleanPrompt("alice@target.example", "Allow selected key?")
 
-        transport.authenticateJumpHost(client, Host(username = "alice", pubkeyId = pubkey.id))
+        transport.authenticateJumpHost(client, Host(username = "alice", hostname = "jump.example", pubkeyId = pubkey.id))
         assertDecision()
-        verify(prompts, times(2)).requestBooleanPrompt(null, "Allow selected key?")
+        verify(prompts).requestBooleanPrompt("alice@jump.example", "Allow selected key?")
 
         // A later authentication needs its own decision, even for the same client and key.
         transport.authenticate()
         assertDecision()
-        verify(prompts, times(3)).requestBooleanPrompt(null, "Allow selected key?")
+        verify(prompts, times(2)).requestBooleanPrompt("alice@target.example", "Allow selected key?")
     }
 
     @Test
@@ -406,6 +413,59 @@ class SSHAuthenticationTest {
         assertThat(offered).hasSize(2)
         verify(bridge).dismissAuthBannersFrom("jump")
         verify(bridge, atLeastOnce()).dismissAuthBannersFrom("target")
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun jumpAndTarget_identifyTheAccountBeforeApprovingTheSameKey() = runTest {
+        val prompts = PromptManager()
+        `when`(bridge.promptManager).thenReturn(prompts)
+        val jumpClient = mock(SshClient::class.java)
+        captureAuthentication(jumpClient, "operator")
+        val jump = Host(hostname = "gateway.example", nickname = "target", port = 2222)
+        val transport = ssh()
+        transport.host = transport.host!!.copy(jumpHostId = jump.id)
+        load("shared", firstKey, confirmation = true)
+
+        suspend fun checkApproval(expected: String, approve: Boolean) {
+            val signing = async { handler.onSignatureRequest(offered.last().single(), byteArrayOf(1)) }
+            runCurrent()
+            val prompt = prompts.promptState.value as PromptRequest.BooleanPrompt
+            assertThat(prompt.instructions).isEqualTo(expected)
+            prompts.respond(PromptResponse.BooleanResponse(approve))
+            assertThat(signing.await() != null).isEqualTo(approve)
+        }
+
+        val authentication = async { transport.authenticateJumpHost(jumpClient, jump) }
+        runCurrent()
+        prompts.respond(PromptResponse.StringResponse("operator"))
+        authentication.await()
+        checkApproval("operator@gateway.example:2222", approve = false)
+        transport.authenticate()
+        checkApproval("alice@target.example", approve = true)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun jumpAndTarget_identifyTheServerBeforeRequestingUsername() = runTest {
+        val prompts = PromptManager()
+        `when`(bridge.promptManager).thenReturn(prompts)
+        val jump = Host(hostname = "2001:db8::8", nickname = "target", port = 2222)
+        val transport = ssh()
+        transport.host = transport.host!!.copy(username = "", jumpHostId = jump.id)
+
+        suspend fun checkUsername(expected: String, authenticate: suspend () -> Unit) {
+            val login = async { authenticate() }
+            runCurrent()
+            val prompt = prompts.promptState.value as PromptRequest.StringPrompt
+            assertThat(prompt.instructions).isEqualTo(expected)
+            assertThat(prompt.isPassword).isFalse()
+            prompts.respond(PromptResponse.StringResponse("alice"))
+            login.await()
+        }
+
+        checkUsername("[2001:db8::8]:2222") { transport.authenticateJumpHost(client, jump) }
+        checkUsername("target.example") { transport.authenticate() }
     }
 
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)

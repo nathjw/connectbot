@@ -197,6 +197,10 @@
 	<!-- Prompt for the password to unlock a certain pubkey. -->
 	<string name="prompt_pubkey_password">"Password for key '%1$s'"</string>
 
+	<!-- Identifies the final SSH server above a username, key passphrase, or signing prompt. The argument is its actual login address. -->
+	<string name="prompt_ssh_destination">Destination · %1$s</string>
+	<!-- Identifies the current ProxyJump server above a username, key passphrase, or signing prompt. The argument is its actual login address. -->
+	<string name="prompt_ssh_jump_host">Jump host · %1$s</string>
 	<!-- Prompt for whether to allow SSH Authentication Agent to use the specified key. Note that the '\n' means split the line so it's actually "host to use key" -->
 	<string name="prompt_allow_agent_to_use_key">"Allow remote host to"\n"use key '%1$s'?"</string>
 

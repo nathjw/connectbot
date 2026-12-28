@@ -80,8 +80,10 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -119,6 +121,7 @@ import org.connectbot.service.TerminalKeyListener
 import org.connectbot.service.TerminalManager
 import org.connectbot.sshlib.KeyFingerprint
 import org.connectbot.sshlib.PublicKey
+import org.connectbot.sshlib.SshClient
 import org.connectbot.terminal.DelKeyMode
 import org.connectbot.terminal.ProgressState
 import org.connectbot.terminal.TerminalDimensions
@@ -343,6 +346,36 @@ class ConsoleScreenTest {
             prompts.cancelPrompt()
         }
         verify(repository).saveKnownHostBlocking(host, host.hostname, host.port, key.type, key.encoded)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w390dp-h844dp-xhdpi")
+    fun loginIdentifiesEachHopEvenWithTheSameNickname() = runBlocking {
+        val jump = Host(nickname = "Work", hostname = "gateway.example", port = 2222)
+        val destination = Host(nickname = "Work", hostname = "spark.example", jumpHostId = jump.id)
+        val prompts = PromptManager()
+        val bridge = consoleBridge(destination, prompts, connecting = true)
+        val manager = mock(TerminalManager::class.java)
+        `when`(manager.res).thenReturn(composeTestRule.activity.resources)
+        val ssh = SSH(destination, bridge, manager)
+        showBridges(bridge)
+
+        suspend fun checkPrompt(label: String, capture: String, login: suspend () -> Unit) {
+            val pending = async(start = CoroutineStart.UNDISPATCHED) { login() }
+            try {
+                composeTestRule.onNodeWithTag("terminal").assertDoesNotExist()
+                composeTestRule.onNodeWithText(label).assertIsDisplayed()
+                composeTestRule.onNodeWithText("Username:").assertIsDisplayed()
+                captureApps(capture)
+            } finally {
+                pending.cancelAndJoin()
+                prompts.cancelPrompt()
+            }
+        }
+
+        checkPrompt("Jump host · gateway.example:2222", "jump-username") { ssh.authenticateJumpHost(mock(SshClient::class.java), jump) }
+        checkPrompt("Destination · spark.example", "target-username") { ssh.authenticate() }
     }
 
     @Test
