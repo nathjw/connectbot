@@ -34,6 +34,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -50,7 +52,7 @@ import org.connectbot.transport.browser
 import org.connectbot.transport.phoneAddress
 import java.util.UUID
 
-/** One authenticated transport. Only the opt-in survives disconnect or replacement. */
+/** One authenticated transport. Only the landing preference survives disconnect or replacement. */
 internal class CustomAppsSession(
     private val context: Context,
     private val source: CustomAppsSource,
@@ -86,19 +88,23 @@ internal class CustomAppsSession(
             scope.launch {
                 // Separate from backed-up/default preferences and repository sync.
                 preferences = context.getSharedPreferences("custom_apps", Context.MODE_PRIVATE)
-                val enabled = preferences.getBoolean(key, false)
-                _loadOnConnect.value = enabled
-                if (enabled) open()
+                _loadOnConnect.value = preferences.getBoolean(key, true)
             }
         }
+    }
+
+    // Only a console the user actually visits should probe its SSH destination.
+    // Leaving the screen cancels this wait, not the session's shared catalogue read.
+    suspend fun discover(): Boolean {
+        if (saved && !loadOnConnect.filterNotNull().first()) return false
+        open()
+        return result.filterNotNull().first() is CustomAppsResult.Visible
     }
 
     fun setLoadOnConnect(enabled: Boolean) {
         if (!lifetime.isActive || _loadOnConnect.value == null) return
         // Preferences have already loaded on IO. apply() persists the change asynchronously.
-        preferences.edit {
-            if (enabled) putBoolean(key, true) else remove(key)
-        }
+        preferences.edit { putBoolean(key, enabled) }
         _loadOnConnect.value = enabled
     }
 
@@ -251,7 +257,7 @@ internal class CustomAppsSession(
         return before.listening && before == after
     }
 
-    // The sheet owns browser handoff only. A cancelled wait never sends Stop.
+    // The screen owns browser handoff only. A cancelled wait never sends Stop.
     @Synchronized
     fun connect(
         app: SyncCustomApp,

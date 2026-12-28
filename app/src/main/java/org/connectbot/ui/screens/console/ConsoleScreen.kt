@@ -56,6 +56,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Apps
@@ -174,6 +175,7 @@ import org.connectbot.terminal.SelectionController
 import org.connectbot.terminal.Terminal
 import org.connectbot.terminal.TerminalAccessibilityOptions
 import org.connectbot.terminal.TerminalDimensions
+import org.connectbot.transport.CustomAppsResult
 import org.connectbot.ui.LoadingScreen
 import org.connectbot.ui.LocalTerminalManager
 import org.connectbot.ui.components.AuthBannerDialog
@@ -624,7 +626,7 @@ private fun BoxScope.ConsoleAuthenticationOverlay(
     bridge: TerminalBridge,
     disconnected: Boolean,
     connecting: Boolean,
-    termFocusRequester: FocusRequester,
+    termFocusRequester: FocusRequester?,
     onDisconnectRequest: () -> Unit,
     onReconnect: () -> Unit,
 ) {
@@ -669,7 +671,7 @@ private fun BoxScope.ConsoleAuthenticationOverlay(
             bridge.promptManager.cancelPrompt()
         },
         onDismiss = {
-            termFocusRequester.requestFocus()
+            termFocusRequester?.requestFocus()
         },
         modifier = Modifier.align(Alignment.BottomCenter),
     )
@@ -729,6 +731,8 @@ private fun BoxScope.ConsoleAuthenticationOverlay(
         }
     }
 }
+
+private enum class ConsolePage { Discovering, Apps, AppsFromTerminal, Terminal }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -859,17 +863,28 @@ fun ConsoleScreen(
     val customApps = key(currentBridge) {
         currentBridge?.let { viewModel.customApps(it)?.collectAsState()?.value }
     }
-    val loadApps = key(customApps) { customApps?.loadOnConnect?.collectAsState()?.value == true }
-    var customAppsId by rememberSaveable { mutableStateOf<String?>(null) }
-    var restoreCustomAppsFocus by remember(currentBridge) { mutableStateOf(false) }
-    val showCustomApps = customApps != null && customAppsId == customApps.id
+    // Navigation belongs to this live SSH connection. A reconnect (even to the
+    // same saved host) must make a fresh decision. Refresh never changes pages.
+    var page by key(customApps?.id) {
+        rememberSaveable { mutableStateOf(if (customApps == null) ConsolePage.Terminal else ConsolePage.Discovering) }
+    }
+    LaunchedEffect(customApps, page) {
+        if (customApps != null && page == ConsolePage.Discovering) {
+            val compatible = customApps.discover()
+            if (page == ConsolePage.Discovering) page = if (compatible) ConsolePage.Apps else ConsolePage.Terminal
+        }
+    }
+    val appsList = key(customApps?.id) { rememberLazyListState() }
+    val hasApps = key(customApps) { customApps?.result?.collectAsState()?.value is CustomAppsResult.Visible }
+    val connectingSsh = currentBridge?.isConnecting == true && currentBridge.host.protocol == "ssh" && currentBridge.host.wantSession
+    val showTerminal = !connectingSsh && page == ConsolePage.Terminal
     fun openCustomApps() {
         val session = customApps ?: return
         if (!showMenu) menuImeWasVisible = imeVisible
         resizeSuspended = true
         showMenu = false
         session.open()
-        customAppsId = session.id
+        page = ConsolePage.AppsFromTerminal
     }
     var fontSizeNotice by remember(currentBridge) { mutableStateOf<FontSizeNoticeState?>(null) }
     val activeProfile by currentBridge?.activeProfile?.collectAsState() ?: remember { mutableStateOf(null) }
@@ -918,7 +933,7 @@ fun ConsoleScreen(
     val isHardwareKeyPromptActive = promptState is PromptRequest.BiometricPrompt || promptState is PromptRequest.YubiKeyPivPrompt
 
     // Check if any modal (menu or dialog) is currently active
-    val anyModalActive = showCustomApps || showKeyboardSettings || showMenu || showUrlScanDialog || showResizeDialog ||
+    val anyModalActive = !showTerminal || showKeyboardSettings || showMenu || showUrlScanDialog || showResizeDialog ||
         showDisconnectDialog || showSessionPickerDialog || showTextInputDialog || showConnectionInfoDialog ||
         isHardwareKeyPromptActive || currentAuthBanner != null
 
@@ -1031,11 +1046,21 @@ fun ConsoleScreen(
         }
     }
 
-    // Request focus on terminal when screen appears (e.g., returning from navigation)
-    LaunchedEffect(Unit) {
-        termFocusRequester.requestFocus()
-        // Initial auto-hide timer start (without forcing show)
-        handleTerminalInteraction(isInteraction = false)
+    // Keep the terminal and its IME out of the apps and authentication screens.
+    // The terminal surface and its Android input view are separate focus targets.
+    LaunchedEffect(currentBridge, showTerminal, uiState.isLoading) {
+        selectionController = null
+        composeController = null
+        if (showTerminal && !uiState.isLoading && currentBridge != null) {
+            if (showSoftwareKeyboard) {
+                termFocusRequester.requestFocus()
+            } else {
+                terminalSurfaceFocus.requestFocus()
+            }
+            handleTerminalInteraction(isInteraction = false)
+        } else if (promptState == null) {
+            keyboardController?.hide()
+        }
     }
 
     // Track actual IME visibility using WindowInsets to detect user dismissing with back button
@@ -1046,20 +1071,6 @@ fun ConsoleScreen(
     val windowFocused = LocalWindowInfo.current.isWindowFocused
     val imeAnimating = WindowInsets.imeAnimationSource.getBottom(density) !=
         WindowInsets.imeAnimationTarget.getBottom(density)
-
-    LaunchedEffect(restoreCustomAppsFocus, windowFocused, anyModalActive) {
-        if (restoreCustomAppsFocus && windowFocused && !anyModalActive) {
-            withFrameNanos { }
-            restoreCustomAppsFocus = false
-            // The terminal surface and its Android IME input view are separate focus targets.
-            if (showSoftwareKeyboard) {
-                termFocusRequester.requestFocus()
-                if (menuImeWasVisible) keyboardController?.show()
-            } else {
-                terminalSurfaceFocus.requestFocus()
-            }
-        }
-    }
 
     // Popup dismissal precedes window focus restoration and the IME animation.
     // Retain the PTY size through that transition, including menus opening dialogs.
@@ -1160,15 +1171,6 @@ fun ConsoleScreen(
         }
         previousBridgeIdForSessionOpen = currentBridgeId
         previousSessionOpen = sessionOpen
-    }
-
-    // Reset selection and compose controllers when bridge changes
-    LaunchedEffect(currentBridge) {
-        selectionController = null
-        composeController = null
-        if (currentBridge != null) {
-            termFocusRequester.requestFocus()
-        }
     }
 
     // Initialize forceSize from profile when bridge changes
@@ -1311,7 +1313,7 @@ fun ConsoleScreen(
                 .padding(
                     start = innerPadding.calculateStartPadding(layoutDirection),
                     end = innerPadding.calculateEndPadding(layoutDirection),
-                    top = if (!titleBarHide) titleBarHeight else innerPadding.calculateTopPadding(),
+                    top = if (showTerminal && !titleBarHide) titleBarHeight else innerPadding.calculateTopPadding(),
                     bottom = innerPadding.calculateBottomPadding(),
                 )
                 .windowInsetsPadding(WindowInsets.imeAnimationTarget),
@@ -1339,6 +1341,47 @@ fun ConsoleScreen(
             when {
                 uiState.isLoading -> {
                     LoadingScreen(modifier = Modifier.fillMaxSize())
+                }
+
+                !showTerminal && currentBridge != null -> {
+                    Box(Modifier.fillMaxSize()) {
+                        if (connectingSsh || customApps == null) {
+                            SessionLoading(
+                                currentBridge.host.nickname.ifBlank { currentBridge.host.hostname },
+                                onBack = navigateBack,
+                                showProgress = promptState == null,
+                            )
+                        } else {
+                            val terminal = {
+                                page = ConsolePage.Terminal
+                                handleTerminalInteraction(isTerminalTap = true)
+                            }
+                            key(customApps.id) {
+                                if (page == ConsolePage.Discovering) {
+                                    SessionLoading(customApps.destination, onBack = navigateBack, onTerminal = terminal)
+                                } else {
+                                    CustomAppsScreen(
+                                        session = customApps,
+                                        listState = appsList,
+                                        isCurrent = {
+                                            viewModel.customApps(currentBridge)?.value === customApps && page != ConsolePage.Terminal
+                                        },
+                                        onBack = if (page == ConsolePage.AppsFromTerminal) terminal else navigateBack,
+                                        onTerminal = terminal,
+                                    )
+                                }
+                            }
+                        }
+                        // The SSH session can still ask for input while the terminal is out of view.
+                        ConsoleAuthenticationOverlay(
+                            currentBridge,
+                            disconnected,
+                            connecting,
+                            termFocusRequester = null,
+                            onDisconnectRequest = { currentBridge.dispatchDisconnect(DisconnectReason.USER_REQUESTED) },
+                            onReconnect = { viewModel.reconnect(currentBridge) },
+                        )
+                    }
                 }
 
                 uiState.bridges.isNotEmpty() -> {
@@ -1441,17 +1484,6 @@ fun ConsoleScreen(
             }
         }
 
-        if (showCustomApps) {
-            key(customApps.id) {
-                CustomAppsSheet(
-                    customApps,
-                    isCurrent = { currentBridge?.let { viewModel.customApps(it)?.value } === customApps && customAppsId == customApps.id },
-                ) {
-                    customAppsId = null
-                    restoreCustomAppsFocus = true
-                }
-            }
-        }
         if (showKeyboardSettings && currentBridge != null) {
             KeyboardWorkflowDialog(onDismiss = { showKeyboardSettings = false }) {
                 ConsoleKeyboardSettings(currentBridge, onNavigateBack = { showKeyboardSettings = false })
@@ -1545,7 +1577,7 @@ fun ConsoleScreen(
 
         // Overlay TopAppBar - always visible when titleBarHide is false,
         // or temporarily visible when titleBarHide is true and showTitleBar is true
-        if (!titleBarHide || showTitleBar) {
+        if (showTerminal && (!titleBarHide || showTitleBar)) {
             val density = LocalDensity.current
             TopAppBar(
                 title = {
@@ -1589,7 +1621,7 @@ fun ConsoleScreen(
                     }
 
                     val width = with(density) { LocalWindowInfo.current.containerSize.width.toDp() }
-                    if (loadApps && width >= (if (hasMultipleSessions) 408.dp else 360.dp)) {
+                    if (hasApps && width >= (if (hasMultipleSessions) 368.dp else 320.dp)) {
                         IconButton(onClick = ::openCustomApps, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Default.Apps, stringResource(R.string.custom_apps_title))
                         }

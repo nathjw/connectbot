@@ -30,7 +30,6 @@ import android.graphics.Canvas
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
-import androidx.activity.ComponentDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +47,7 @@ import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -128,7 +128,7 @@ import org.connectbot.ui.navigation.safePopBackStack
 import org.connectbot.ui.screens.console.ConsoleScreen
 import org.connectbot.ui.screens.console.ConsoleUiState
 import org.connectbot.ui.screens.console.ConsoleViewModel
-import org.connectbot.ui.screens.console.CustomAppsSheet
+import org.connectbot.ui.screens.console.CustomAppsScreen
 import org.connectbot.ui.screens.console.FontSizeNotice
 import org.connectbot.ui.screens.console.SessionPickerDialog
 import org.connectbot.ui.theme.ConnectBotTheme
@@ -244,7 +244,12 @@ class ConsoleScreenTest {
         }
     }
 
-    private fun openShortcutConsole(profileId: UUID? = null, prompts: PromptManager = PromptManager(), apps: CustomAppsSession? = null): TerminalBridge {
+    private fun openShortcutConsole(
+        profileId: UUID? = null,
+        prompts: PromptManager = PromptManager(),
+        apps: CustomAppsSession? = null,
+        sessions: MutableStateFlow<CustomAppsSession?> = MutableStateFlow(apps),
+    ): TerminalBridge {
         val emulator = TerminalEmulatorFactory.create()
         val keyHandler = TerminalKeyListener(TerminalEmulatorKeyDispatcher(emulator))
         val bridge = mockTerminalBridge()
@@ -263,28 +268,126 @@ class ConsoleScreenTest {
         val viewModel = mock(ConsoleViewModel::class.java)
         `when`(viewModel.uiState).thenReturn(MutableStateFlow(ConsoleUiState(bridges = listOf(bridge), isLoading = false)))
         `when`(viewModel.networkStatusMessages).thenReturn(MutableSharedFlow())
-        if (apps != null) {
-            `when`(viewModel.customApps(bridge)).thenReturn(MutableStateFlow(apps))
+        if (sessions.value != null) {
+            `when`(viewModel.customApps(bridge)).thenReturn(sessions)
             `when`(bridge.canFowardPorts()).thenReturn(true)
         }
         setContent(mockConsoleViewModel = viewModel)
         navigateToConsoleScreen(host.id)
-        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        composeTestRule.waitForIdle()
+        if (sessions.value == null) composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
         return bridge
     }
 
-    private fun captureSheet(name: String) {
+    private fun captureApps(name: String) {
         val directory = System.getenv("CONNECTBOT_SCREENSHOT_DIR") ?: return
         val image = composeTestRule.runOnIdle {
             val console = composeTestRule.activity.window.decorView
-            val sheet = requireNotNull(ShadowDialog.getShownDialogs().last { it.isShowing }.window).decorView
             Bitmap.createBitmap(console.width, console.height, Bitmap.Config.ARGB_8888).also {
                 val canvas = Canvas(it)
                 console.draw(canvas)
-                sheet.draw(canvas)
+                ShadowDialog.getShownDialogs().lastOrNull { dialog -> dialog.isShowing }?.window?.decorView?.let { dialog ->
+                    canvas.drawColor(0x66000000)
+                    canvas.translate((console.width - dialog.width) / 2f, (console.height - dialog.height) / 2f)
+                    dialog.draw(canvas)
+                }
             }
         }
         File(directory, "$name.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w390dp-h844dp-night-xhdpi-qwerty")
+    fun customAppsLandFirstAndTerminalRoundTripReusesTheSession() {
+        val io = StandardTestDispatcher()
+        val entries = listOf(
+            SyncCustomApp("2", "JupyterLab", 8888, true, true, false, "/lab"),
+            SyncCustomApp("1", "Open WebUI", 8080, true, true, false, "/"),
+            SyncCustomApp("3", "Model API", 8000, true, false, false, "/"),
+            SyncCustomApp("4", "Metrics", 9090, true, false, false, "/"),
+            SyncCustomApp("5", "Training shell", 2222, true, false, true, "/"),
+        )
+        var reads = 0
+        val tunnels = AppTunnelSource({ setOf(8888, 8000) }) { _, _ -> error("Unexpected automatic connection") }
+        val source = CustomAppsSource(Host(username = "dev", hostname = "spark-01"), tunnels) {
+            reads++
+            CustomAppsResult.Visible(entries)
+        }
+        val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
+        openShortcutConsole(apps = apps)
+        composeTestRule.onNodeWithTag("terminal").assertDoesNotExist()
+        io.scheduler.runCurrent()
+        composeTestRule.waitForIdle()
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("JupyterLab").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Open apps first on this host").assertIsOn()
+        composeTestRule.onNodeWithTag("terminal").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("terminal_keyboard").assertDoesNotExist()
+        captureApps("apps-first")
+        composeTestRule.onNodeWithText("Terminal").assertHeightIsAtLeast(48.dp).performClick()
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Custom Apps").performClick()
+        composeTestRule.onNodeWithText("JupyterLab").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Back").performClick()
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        assertEquals(1, reads)
+        apps.close()
+    }
+
+    @Test
+    fun customAppsRecheckTheSameHostAfterReconnectAndHonourItsPreference() {
+        val io = StandardTestDispatcher()
+        val host = Host(username = "dev", hostname = "spark")
+        var reads = 0
+        fun session() = CustomAppsSession(
+            composeTestRule.activity,
+            CustomAppsSource(host) {
+                reads++
+                CustomAppsResult.Visible(listOf(SyncCustomApp("1", "App $reads", 8000, true, true, false, "/")))
+            },
+            TestScope(io),
+            CoroutineDispatchers(io, io, io),
+        ).also { io.scheduler.runCurrent() }
+        val sessions = MutableStateFlow<CustomAppsSession?>(session())
+        openShortcutConsole(sessions = sessions)
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("App 1").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Terminal").performClick()
+
+        fun reconnect() {
+            sessions.value?.close()
+            sessions.value = session()
+            composeTestRule.waitForIdle()
+            io.scheduler.runCurrent()
+        }
+        reconnect()
+        composeTestRule.onNodeWithText("App 1").assertDoesNotExist()
+        composeTestRule.onNodeWithText("App 2").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Open apps first on this host").performClick()
+        reconnect()
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        assertEquals(2, reads)
+        sessions.value?.close()
+    }
+
+    @Test
+    fun customAppsSlowReadCannotTakeOverAfterSelectingTerminal() {
+        val io = StandardTestDispatcher()
+        val pending = CompletableDeferred<CustomAppsResult>()
+        val source = CustomAppsSource(Host(username = "dev", hostname = "spark")) { pending.await() }
+        val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
+        io.scheduler.runCurrent()
+        openShortcutConsole(apps = apps)
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("Terminal").performClick()
+        pending.complete(CustomAppsResult.Visible(listOf(SyncCustomApp("1", "Notebook", 8090, true, true, false, "/"))))
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Notebook").assertDoesNotExist()
+        composeTestRule.onNodeWithContentDescription("Custom Apps").performClick()
+        composeTestRule.onNodeWithText("Notebook").assertIsDisplayed()
+        apps.close()
     }
 
     @Test
@@ -300,34 +403,35 @@ class ConsoleScreenTest {
         val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
         io.scheduler.runCurrent()
         openShortcutConsole(apps = apps)
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
         composeTestRule.runOnIdle { composeTestRule.activity.window.decorView.requestFocusFromTouch() }
         composeTestRule.onNodeWithTag("title_bar_text_input").performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
         composeTestRule.onNodeWithContentDescription("Custom Apps").assertDoesNotExist()
         composeTestRule.onNodeWithContentDescription("More options").performClick()
         composeTestRule.onNodeWithText("Custom Apps").performScrollTo().assertHeightIsAtLeast(48.dp).performClick()
-        composeTestRule.onNodeWithContentDescription("Refresh apps").assertIsNotEnabled()
-        io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("No apps yet").assertIsDisplayed()
         composeTestRule.onNodeWithText("dev@spark-01").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Load on connect").assertIsOff().assertHeightIsAtLeast(48.dp)
-        captureSheet("first-use")
+        composeTestRule.onNodeWithText("Open apps first on this host").assertIsOn().assertHeightIsAtLeast(48.dp)
+        captureApps("first-use")
         composeTestRule.onNodeWithText("Refresh apps").performClick()
+        composeTestRule.onNodeWithContentDescription("Refresh apps").assertIsNotEnabled()
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("Access denied").assertIsDisplayed()
-        captureSheet("access-denied")
+        captureApps("access-denied")
         composeTestRule.onNodeWithText("Try again").performClick()
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("Example service").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Port 8080").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Port 8080").assertIsDisplayed()
         composeTestRule.onNodeWithText("Interactive").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Load on connect").performClick().assertIsOn()
-        captureSheet("populated")
+        composeTestRule.onNodeWithText("Open apps first on this host").performClick().assertIsOff()
+        captureApps("populated")
         composeTestRule.onNodeWithText("Training shell").assertHeightIsAtLeast(48.dp).performClick()
         composeTestRule.onNodeWithText("/lab").assertIsDisplayed()
-        composeTestRule.runOnIdle { (ShadowDialog.getLatestDialog() as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
+        composeTestRule.runOnIdle { composeTestRule.activity.onBackPressedDispatcher.onBackPressed() }
         composeTestRule.onNodeWithText("Example service").assertIsDisplayed()
-        composeTestRule.runOnIdle { (ShadowDialog.getLatestDialog() as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
-        composeTestRule.onNodeWithContentDescription("Close Custom Apps").assertDoesNotExist()
+        composeTestRule.runOnIdle { composeTestRule.activity.onBackPressedDispatcher.onBackPressed() }
+        composeTestRule.onNodeWithText("Custom Apps").assertDoesNotExist()
         composeTestRule.onNodeWithTag("terminal").assertIsDisplayed().assertIsFocused()
         composeTestRule.onNodeWithContentDescription("Custom Apps").performClick()
         composeTestRule.onNodeWithText("Example service").assertIsDisplayed()
@@ -356,13 +460,13 @@ class ConsoleScreenTest {
         )
         io.scheduler.runCurrent()
         openShortcutConsole(apps = apps)
-        composeTestRule.onNodeWithContentDescription("More options").performClick()
-        composeTestRule.onNodeWithText("Custom Apps").performScrollTo().performClick()
+        composeTestRule.onNodeWithTag("terminal").assertDoesNotExist()
         io.scheduler.runCurrent()
+        composeTestRule.onNodeWithTag("terminal").assertDoesNotExist()
         composeTestRule.onNodeWithText("Open").assertIsDisplayed()
         composeTestRule.onNodeWithText("Connect").assertIsDisplayed()
         composeTestRule.onNodeWithText("Unverified").assertIsDisplayed()
-        captureSheet("services")
+        captureApps("services")
         composeTestRule.onNodeWithText("Review").performClick()
         composeTestRule.onNodeWithText("127.0.0.1:8070").assertIsDisplayed()
         composeTestRule.onNodeWithText("Cancel").performClick()
@@ -375,17 +479,17 @@ class ConsoleScreenTest {
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("127.0.0.1:47892").assertIsDisplayed()
         composeTestRule.onNodeWithText("127.0.0.1:8070").assertIsDisplayed()
-        captureSheet("mapping")
-        composeTestRule.onNodeWithText("Copy").performClick()
+        captureApps("mapping")
+        composeTestRule.onNodeWithContentDescription("Copy").performClick()
         io.scheduler.runCurrent()
         composeTestRule.runOnIdle {
             val clipboard = composeTestRule.activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             assertEquals("127.0.0.1:47892", clipboard.primaryClip?.getItemAt(0)?.text.toString())
         }
-        composeTestRule.runOnIdle { (ShadowDialog.getShownDialogs().last { it.isShowing } as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
+        composeTestRule.runOnIdle { composeTestRule.activity.onBackPressedDispatcher.onBackPressed() }
         composeTestRule.onNodeWithText("Connected").assertIsDisplayed()
         composeTestRule.onNodeWithText("Unverified").assertIsDisplayed()
-        captureSheet("connected")
+        captureApps("connected")
         composeTestRule.onNodeWithText("Metrics").performClick()
         composeTestRule.onNodeWithText("Close tunnel").performClick()
         io.scheduler.runCurrent()
@@ -442,31 +546,31 @@ class ConsoleScreenTest {
         val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
         apps.open()
         io.scheduler.runCurrent()
-        composeTestRule.setContent { ConnectBotTheme { CustomAppsSheet(apps, openBrowser = browser::add) {} } }
+        composeTestRule.setContent { ConnectBotTheme { CustomAppsScreen(apps, openBrowser = browser::add) {} } }
         fun click(text: String) = composeTestRule.onNodeWithText(text).performClick()
         click("Start")
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("Complete").assertIsDisplayed()
         assertTrue(browser.isEmpty())
-        captureSheet("jobs")
+        captureApps("jobs")
         click("Start")
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("This attempt didn’t start.", substring = true).assertIsDisplayed()
         composeTestRule.onNodeWithText("Complete").assertIsDisplayed()
         assertEquals(1, starts)
-        captureSheet("refused-rerun")
+        captureApps("refused-rerun")
         click("Launch")
         composeTestRule.onNodeWithText("Starting…").assertIsDisplayed()
         io.scheduler.runCurrent()
-        captureSheet("starting")
+        captureApps("starting")
         io.scheduler.advanceTimeBy(30_001)
-        captureSheet("slow")
+        captureApps("slow")
         ready = true
         click("Check again")
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("Unverified service").assertIsDisplayed()
         assertTrue(browser.isEmpty())
-        captureSheet("ownership-review")
+        captureApps("ownership-review")
         click("Cancel")
         ownershipVerified = true
         click("Open")
@@ -475,11 +579,11 @@ class ConsoleScreenTest {
         assertEquals(2, starts)
         click("Web viewer")
         composeTestRule.onNodeWithText("Close tunnel").assertIsDisplayed()
-        captureSheet("details")
+        captureApps("details")
         click("Stop on host")
         composeTestRule.onNodeWithText("Stop Web viewer on the host?").assertIsDisplayed()
         composeTestRule.onNodeWithText("including desktop users", substring = true).assertIsDisplayed()
-        captureSheet("confirm")
+        captureApps("confirm")
         click("Cancel")
         assertEquals(0, stops)
         click("Stop on host")
@@ -490,7 +594,7 @@ class ConsoleScreenTest {
         click("Launch")
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithText("Port changed from 8080 to 8081.").assertIsDisplayed()
-        captureSheet("changed")
+        captureApps("changed")
         assertEquals(2, starts)
         apps.close()
     }
@@ -515,7 +619,7 @@ class ConsoleScreenTest {
         apps.open()
         io.scheduler.runCurrent()
         composeTestRule.setContent {
-            ConnectBotTheme { CustomAppsSheet(apps, isCurrent = { current }, openBrowser = launches::add) {} }
+            ConnectBotTheme { CustomAppsScreen(apps, isCurrent = { current }, openBrowser = launches::add) {} }
         }
         composeTestRule.onNodeWithText("Open").performClick()
         io.scheduler.runCurrent()
@@ -546,7 +650,7 @@ class ConsoleScreenTest {
         )
         apps.open()
         io.scheduler.runCurrent()
-        composeTestRule.setContent { ConnectBotTheme { CustomAppsSheet(apps) {} } }
+        composeTestRule.setContent { ConnectBotTheme { CustomAppsScreen(apps) {} } }
         composeTestRule.onNodeWithText("Connect").performClick()
         io.scheduler.runCurrent()
         composeTestRule.onNodeWithContentDescription("Back").performClick()
@@ -587,7 +691,7 @@ class ConsoleScreenTest {
         val visible = mutableStateOf(true)
         var current = true
         restoration.setContent {
-            if (visible.value) ConnectBotTheme { CustomAppsSheet(apps, isCurrent = { current }, openBrowser = launches::add) {} }
+            if (visible.value) ConnectBotTheme { CustomAppsScreen(apps, isCurrent = { current }, openBrowser = launches::add) {} }
         }
         composeTestRule.onNodeWithText("Open").performClick()
         io.scheduler.runCurrent()
@@ -624,7 +728,7 @@ class ConsoleScreenTest {
         apps.open()
         io.scheduler.runCurrent()
         val restoration = StateRestorationTester(composeTestRule)
-        restoration.setContent { ConnectBotTheme { CustomAppsSheet(apps) {} } }
+        restoration.setContent { ConnectBotTheme { CustomAppsScreen(apps) {} } }
         composeTestRule.onNodeWithText("Example service").performClick()
         composeTestRule.onNodeWithText("/lab").assertIsDisplayed()
         restoration.emulateSavedInstanceStateRestore()
@@ -648,34 +752,34 @@ class ConsoleScreenTest {
         val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
         apps.open()
         io.scheduler.runCurrent()
-        composeTestRule.setContent { ConnectBotTheme { CustomAppsSheet(apps) {} } }
+        composeTestRule.setContent { ConnectBotTheme { CustomAppsScreen(apps) {} } }
         val shortName = name.take(255) + "…"
-        composeTestRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Port 8080"))
-        composeTestRule.onNodeWithText("Port 8080", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        composeTestRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasContentDescription("Port 8080"))
+        composeTestRule.onNodeWithContentDescription("Port 8080", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithText(shortName).assertIsDisplayed().performClick()
         composeTestRule.onNodeWithText(shortName).assertIsDisplayed()
-        composeTestRule.onNodeWithText("Port 8080").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Port 8080").assertIsDisplayed()
         composeTestRule.onNodeWithText(path.take(256) + "…").performScrollTo().assertIsDisplayed()
         apps.close()
     }
 
     @Test
     @Config(qualifiers = "w320dp-h560dp-xhdpi", fontScale = 2f)
-    fun customAppsNarrowScreenKeepsOverflowAndListPosition() {
+    fun customAppsNarrowScreenKeepsListPosition() {
         val io = StandardTestDispatcher()
         val entries = List(30) { SyncCustomApp("$it", "App $it", 8000 + it, true, true, false, "/lab") }
         val source = CustomAppsSource(Host(username = "dev", hostname = "spark-01")) { CustomAppsResult.Visible(entries) }
         val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
         io.scheduler.runCurrent()
-        apps.setLoadOnConnect(true)
         openShortcutConsole(apps = apps)
-        composeTestRule.onNodeWithContentDescription("Custom Apps").assertDoesNotExist()
-        composeTestRule.onNodeWithContentDescription("More options").performClick()
-        composeTestRule.onNodeWithText("Custom Apps").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
         io.scheduler.runCurrent()
         composeTestRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("App 25"))
         composeTestRule.onNodeWithText("App 25").performClick()
-        composeTestRule.runOnIdle { (ShadowDialog.getLatestDialog() as ComponentDialog).onBackPressedDispatcher.onBackPressed() }
+        composeTestRule.runOnIdle { composeTestRule.activity.onBackPressedDispatcher.onBackPressed() }
+        composeTestRule.onNodeWithText("App 25").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Terminal").performClick()
+        composeTestRule.onNodeWithContentDescription("Custom Apps").performClick()
         composeTestRule.onNodeWithText("App 25").assertIsDisplayed()
         apps.close()
     }

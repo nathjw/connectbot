@@ -1,5 +1,30 @@
 # NVIDIA Sync Custom Apps compatibility
 
+## Opening a host
+
+When you visit an interactive SSH session, ConnectBot checks the authenticated
+destination for visible NVIDIA Sync apps. The first screen is **Custom Apps**
+when it finds any. A missing, empty, hidden, unreadable or unsupported catalogue
+takes you to the terminal. You can also tap **Terminal** while discovery is in
+progress. A late response won’t switch you back.
+
+<img src="images/custom-apps.png" width="270" alt="Custom Apps list with a Terminal shortcut and a per-host switch"> <img src="images/app-tunnel.png" width="270" alt="Connected app showing the local address, copy and close tunnel controls">
+
+These Android screens use a sample catalogue and simulated service states.
+
+- Tap **Open** for a web service or **Connect** to get a local address. **Review**
+  asks you to confirm an unverified destination. Tap the app name for details.
+- Tap the grid in the terminal toolbar or choose **Custom Apps** in the menu.
+  Refresh the list after making changes in desktop Sync.
+- Turn off **Open apps first on this host** below the list to skip automatic
+  discovery next time. This device stores the choice per saved host, username,
+  hostname and SSH port. Temporary sessions use the default.
+
+Discovery uses a read-only SSH exec channel and only runs when you visit the
+session. The result stays with that live connection. Discovery never runs an
+app, creates a tunnel or opens the browser. Mosh, forwarding-only connections,
+local sessions and Telnet skip discovery.
+
 ## Catalogue
 
 On a Linux account with NVIDIA Sync 0.162.0-9, the observed file was
@@ -27,8 +52,7 @@ the tests are synthetic variations on the observed entry.
 
 ## Connecting to an existing service
 
-The live SSH sheet reads the catalogue without launching anything. Interactive
-entries show details. For other entries, `autoOpen` selects browser mode. A port
+Interactive entries show details. For other entries, `autoOpen` selects browser mode. A port
 number or root path alone says nothing about the protocol. No connection is
 attempted until the user chooses an action.
 
@@ -77,7 +101,7 @@ adb reverse --remove tcp:39112
 ```
 
 Run again with `-e noBrowser true` on an emulator without an HTTP handler.
-The test supplies a synthetic catalogue to the sheet and uses real sshlib
+The test supplies a synthetic catalogue to the screen and uses real sshlib
 clients and sockets for the forwarding checks.
 
 ## Process behavior on 0.162.0-9

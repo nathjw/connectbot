@@ -57,34 +57,50 @@ class CustomAppsSessionTest {
     ) = CustomAppsSession(context, CustomAppsSource(account, read = read), backgroundScope, CoroutineDispatchers(io, io, io))
 
     @Test
-    fun optInIsQuietOncePerConnectionAndScopedToSavedDestination() = runTest(io) {
+    fun discoveryIsOncePerVisitedConnectionWithOptOutScopedToSavedDestination() = runTest(io) {
         val first = connect()
         testScheduler.runCurrent()
-        assertEquals(false, first.loadOnConnect.value)
+        assertEquals(true, first.loadOnConnect.value)
         assertEquals("dev@spark:2222", first.destination)
-        first.setLoadOnConnect(true)
+        assertEquals(0, reads)
+        repeat(2) { assertEquals(false, first.discover()) }
+        assertEquals(1, reads)
+        first.setLoadOnConnect(false)
         first.close()
+
+        val optedOut = connect(host.copy(nickname = "renamed"))
+        assertEquals(false, optedOut.discover())
+        assertNull(optedOut.result.value)
+        assertEquals(1, reads)
+        optedOut.open()
+        testScheduler.runCurrent()
+        assertEquals(2, reads)
+
         listOf(
             host.copy(id = UUID.randomUUID()),
             host.copy(hostname = "elsewhere"),
             host.copy(username = "other"),
             host.copy(port = 22),
             host.copy(isTemporary = true),
-        ).forEach { connect(it) }
-        testScheduler.runCurrent()
-        assertEquals(0, reads)
-        val second = connect(host.copy(nickname = "renamed"))
-        testScheduler.runCurrent()
-        assertEquals(1, reads)
-        assertEquals(true, second.loadOnConnect.value)
-        second.open()
-        second.open()
-        second.setLoadOnConnect(false)
-        second.close()
-        val third = connect()
-        testScheduler.runCurrent()
-        assertNull(third.result.value)
-        assertEquals(1, reads)
+        ).forEach { account ->
+            val other = connect(account) { CustomAppsResult.Visible(listOf(web)) }
+            assertEquals(true, other.discover())
+            other.close()
+        }
+        optedOut.setLoadOnConnect(true)
+        optedOut.close()
+        val third = connect { CustomAppsResult.Visible(listOf(web)) }
+        assertEquals(true, third.discover())
+    }
+
+    @Test
+    fun allCatalogueProblemsFallBackToTheTerminal() = runTest(io) {
+        CustomAppsResult.Problem.entries.forEach { problem ->
+            val apps = connect { problem }
+            assertEquals(false, apps.discover())
+            assertEquals(problem, apps.result.value)
+            apps.close()
+        }
     }
 
     @Test

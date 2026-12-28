@@ -722,20 +722,14 @@
 	<string name="console_menu_close">"Close"</string>
 	<!-- Button to paste from the clipboard to the terminal. -->
 	<string name="console_menu_paste">"Paste"</string>
-	<!-- Console overflow item, shortcut and sheet title for NVIDIA Sync. -->
+	<!-- Console overflow item, shortcut and screen title for NVIDIA Sync. -->
 	<string name="custom_apps_title">Custom Apps</string>
 	<!-- TalkBack label for the button that rereads the remote catalogue. -->
 	<string name="custom_apps_refresh">Refresh apps</string>
-	<!-- TalkBack label for returning to the terminal. -->
-	<string name="custom_apps_close">Close Custom Apps</string>
-	<!-- Per-account switch for automatic discovery after SSH login. -->
-	<string name="custom_apps_load">Load on connect</string>
-	<!-- Explains the scope of the switch below the account name. -->
-	<string name="custom_apps_scope">Only for this account and host on this device</string>
-	<!-- Shown instead of the switch for temporary connections. -->
-	<string name="custom_apps_temporary">Save this host to load apps on connect.</string>
+	<!-- Per-account preference below the app list. Disable to connect directly to the terminal. -->
+	<string name="custom_apps_load">Open apps first on this host</string>
 	<!-- Announced while reading the catalogue over SSH. -->
-	<string name="custom_apps_loading">Reading NVIDIA Sync settings…</string>
+	<string name="custom_apps_loading">Looking for apps…</string>
 	<!-- The remote catalogue is a valid empty array. -->
 	<string name="custom_apps_empty">No apps yet</string>
 	<!-- No remote catalogue file exists for the connected account. -->
@@ -793,7 +787,7 @@
 	<!-- Remote ownership cannot be established. -->
 	<string name="custom_apps_unverified">Unverified</string>
 	<!-- Remote listener belongs to the Sync process group. -->
-	<string name="custom_apps_managed">Managed by Sync</string>
+	<string name="custom_apps_managed">Managed</string>
 	<!-- Local tunnel status, independent of the remote service. -->
 	<string name="custom_apps_connected">Connected</string>
 	<!-- Label for the selectable local endpoint. -->
@@ -805,17 +799,15 @@
 	<!-- Release the local listener only. -->
 	<string name="custom_apps_detach">Close tunnel</string>
 	<!-- Explanation below the local endpoint. -->
-	<string name="custom_apps_keep">Keep SSH connected while using this address. Closing the tunnel leaves the host process alone.</string>
-	<!-- Security note about forwarded services. -->
-	<string name="custom_apps_trust">SSH protects the connection to the host. The service may still require sign-in.</string>
+	<string name="custom_apps_keep">Closing the tunnel keeps the remote app running.</string>
 	<!-- Title of the unverified service confirmation. -->
 	<string name="custom_apps_review_title">Unverified service</string>
 	<!-- Ask the user to check the SSH account and destination before forwarding. -->
-	<string name="custom_apps_review_message">ConnectBot can’t verify which app owns this port. Continue only if you recognize the account, host and port.</string>
+	<string name="custom_apps_review_message">App ownership is unknown. Only continue if you recognize this account, host and port.</string>
 	<!-- Title when the local listener could not be created. -->
 	<string name="custom_apps_conflict">Phone port %1$s unavailable</string>
 	<!-- Warn before binding a different local port. -->
-	<string name="custom_apps_alternate_message">Use another available port on this phone? Apps that require a fixed origin may not work. Other listeners will stay open.</string>
+	<string name="custom_apps_alternate_message">Use a different phone port? Apps that require a fixed address may fail.</string>
 	<!-- Explicit consent to use an OS-assigned phone port. -->
 	<string name="custom_apps_alternate">Use another port</string>
 	<!-- Progress message while waiting for the service. -->
@@ -829,13 +821,13 @@
 	<!-- Shown above the usual SSH reconnect action after connection loss. -->
 	<string name="custom_apps_lost">App tunnels closed with SSH. Remote apps may still be running. Reconnect and choose an app to use it again.</string>
 	<!-- Interactive apps have no tunnel action. -->
-	<string name="custom_apps_interactive_hint">This entry needs an interactive terminal. Start it in desktop Sync. ConnectBot doesn’t launch terminal apps.</string>
+	<string name="custom_apps_interactive_hint">Start this interactive app in desktop Sync.</string>
 	<!-- Status while sending a single launch and waiting for readiness -->
 	<string name="custom_apps_starting">Starting…</string>
 	<!-- Status during confirmed remote shutdown -->
 	<string name="custom_apps_stopping">Stopping…</string>
 	<!-- Return to the terminal without stopping the app -->
-	<string name="custom_apps_terminal">Back to terminal</string>
+	<string name="custom_apps_terminal">Terminal</string>
 	<!-- A launch was refused before execution. A previous job result can still be visible. -->
 	<string name="custom_apps_start_refused">This attempt didn’t start. Any result shown is from a previous run.</string>
 	<!-- Destructive action in app details and confirmation -->
@@ -843,7 +835,7 @@
 	<!-- Confirmation title with the app name -->
 	<string name="custom_apps_stop_title">Stop %1$s on the host?</string>
 	<!-- Stop warning below the account, host and port -->
-	<string name="custom_apps_impact">This stops the shared app for everyone, including desktop users. Unsaved work may be lost. To disconnect only this phone, cancel and close the tunnel.</string>
+	<string name="custom_apps_impact">This stops the app for everyone, including desktop users. Unsaved work may be lost.</string>
 	<!-- Host stop could not be confirmed -->
 	<string name="custom_apps_stop_failed">Couldn’t verify that the app stopped. Check again before trying to stop it.</string>
 	<!-- Explanation for disabled remote stop -->
