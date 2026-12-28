@@ -2738,6 +2738,8 @@
 	<!-- FIDO2 Security Key strings -->
 	<!-- Title for FIDO2 connect prompt asking user to connect their security key -->
 	<string name="fido2_connect_title">Connect Security Key</string>
+	<!-- SSH login instruction while a connected USB security key waits for user presence. -->
+	<string name="fido2_usb_touch">Touch your security key to sign in</string>
 	<!-- %1$s is the nickname of the saved SSH key used for authentication. Ask the user to connect the hardware security key via USB or hold it against the device for NFC. -->
 	<string name="fido2_connect_message">Connect your security key via USB or tap it on the back of your device (NFC) to authenticate with \'%1$s\'</string>
 	<!-- Title for FIDO2 PIN prompt asking user to enter their security key PIN -->

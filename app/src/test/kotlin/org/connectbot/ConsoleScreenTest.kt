@@ -95,6 +95,7 @@ import org.connectbot.data.HostRepository
 import org.connectbot.data.SyncCustomApp
 import org.connectbot.data.SyncCustomApps
 import org.connectbot.data.SyncCustomAppsReader
+import org.connectbot.data.entity.Fido2Transport
 import org.connectbot.data.entity.Host
 import org.connectbot.data.entity.KnownHost
 import org.connectbot.data.keyboard.KeyboardItem
@@ -376,6 +377,93 @@ class ConsoleScreenTest {
 
         checkPrompt("Jump host · gateway.example:2222", "jump-username") { ssh.authenticateJumpHost(mock(SshClient::class.java), jump) }
         checkPrompt("Destination · spark.example", "target-username") { ssh.authenticate() }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w390dp-h844dp-xhdpi")
+    fun loginShowsTheFido2PeerThroughPinUsbTouchAndNfcTap() = runBlocking<Unit> {
+        val prompts = mock(PromptManager::class.java)
+        val prompt = MutableStateFlow<PromptRequest?>(null)
+        `when`(prompts.promptState).thenReturn(prompt)
+        val bridge = consoleBridge(Host(nickname = "Work", hostname = "spark.example"), prompts, connecting = true)
+        val ssh = mock(SSH::class.java)
+        val peer = MutableStateFlow<String?>(null)
+        `when`(ssh.fido2Peer).thenReturn(peer)
+        `when`(bridge.transport).thenReturn(ssh)
+        val nfc = MutableStateFlow(false)
+        val signing = MutableStateFlow<Fido2Manager.SigningRequest?>(null)
+        `when`(bridge.fido2Manager.awaitFreshUsbConnection()).thenReturn(true)
+        `when`(bridge.fido2Manager.waitingForNfcSigning).thenReturn(nfc)
+        `when`(bridge.fido2Manager.signingRequest).thenReturn(signing)
+        showBridges(bridge)
+
+        val gateway = "Jump host · operator@gateway.example:2222"
+        val target = "Destination · user@spark.example"
+        fun checkPin(label: String) {
+            composeTestRule.runOnIdle {
+                signing.value = null
+                peer.value = label
+                prompt.value = PromptRequest.Fido2PinPrompt("Work key", null)
+            }
+            composeTestRule.onNodeWithText(composeTestRule.activity.getString(R.string.fido2_pin_title)).assertIsDisplayed()
+            composeTestRule.onNodeWithText(label).assertIsDisplayed()
+            composeTestRule.onNodeWithText("Work").assertDoesNotExist()
+        }
+
+        checkPin(gateway)
+        captureApps("jump-fido2-pin")
+        composeTestRule.runOnIdle { prompt.value = PromptRequest.Fido2ConnectPrompt("Work key", byteArrayOf(1), Fido2Transport.USB) }
+        composeTestRule.onNodeWithText(composeTestRule.activity.getString(R.string.fido2_connect_title)).assertIsDisplayed()
+        composeTestRule.onNodeWithText(gateway).assertIsDisplayed()
+        composeTestRule.runOnIdle {
+            prompt.value = null
+            signing.value = Fido2Manager.SigningRequest(bridge)
+        }
+        composeTestRule.onNodeWithText(composeTestRule.activity.getString(R.string.fido2_usb_touch)).assertIsDisplayed()
+        composeTestRule.onNodeWithText(gateway).assertIsDisplayed()
+        captureApps("jump-fido2-usb")
+
+        checkPin(target)
+        composeTestRule.onNodeWithText(gateway).assertDoesNotExist()
+        composeTestRule.runOnIdle {
+            prompt.value = null
+            signing.value = Fido2Manager.SigningRequest(bridge)
+            nfc.value = true
+        }
+        composeTestRule.onNodeWithText(composeTestRule.activity.getString(R.string.fido2_nfc_tap_title)).assertIsDisplayed()
+        composeTestRule.onNodeWithText(target).assertIsDisplayed()
+        captureApps("target-fido2-nfc")
+        composeTestRule.runOnIdle {
+            nfc.value = false
+            signing.value = null
+            peer.value = null
+        }
+        composeTestRule.onNodeWithText(target).assertDoesNotExist()
+        composeTestRule.onNodeWithText("Work").assertIsDisplayed()
+        verify(bridge.fido2Manager).awaitFreshUsbConnection()
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "w320dp-h240dp-xhdpi")
+    fun loginKeepsFido2PeerVisibleWhileScrollingThePinPromptWithoutAShell() = runBlocking {
+        val prompts = PromptManager()
+        val bridge = consoleBridge(Host(nickname = "Work", wantSession = false), prompts, connecting = true)
+        val ssh = mock(SSH::class.java)
+        val peer = "Jump host · operator@gateway.example:2222"
+        `when`(ssh.fido2Peer).thenReturn(MutableStateFlow(peer))
+        `when`(bridge.transport).thenReturn(ssh)
+        val pending = async(start = CoroutineStart.UNDISPATCHED) { prompts.requestFido2Pin("Work key") }
+        try {
+            showBridges(bridge)
+            composeTestRule.onNodeWithText(composeTestRule.activity.getString(R.string.fido2_cancel)).performScrollTo().assertIsDisplayed()
+            composeTestRule.onNodeWithText(peer).assertIsDisplayed()
+            captureApps("jump-fido2-compact")
+        } finally {
+            prompts.cancelPrompt()
+            pending.cancelAndJoin()
+        }
     }
 
     @Test

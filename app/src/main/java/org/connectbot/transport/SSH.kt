@@ -35,6 +35,8 @@ import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -295,8 +297,7 @@ open class SSH : AbsTransport {
         if (port != DEFAULT_PORT) append(':').append(port)
     }
 
-    // The login header names the final destination even while a jump host is
-    // authenticating. Identify the actual peer independently of its nickname.
+    // A jump host can share a nickname and credentials with the destination.
     private fun Host.loginPrompt(jump: Boolean, login: String = username): String {
         val address = loginAddress(login)
         val label = if (jump) R.string.prompt_ssh_jump_host else R.string.prompt_ssh_destination
@@ -528,7 +529,7 @@ open class SSH : AbsTransport {
                     }
 
                     override suspend fun onSignatureRequest(key: AuthPublicKey, dataToSign: ByteArray): ByteArray? {
-                        if (key.algorithmName.startsWith("sk-")) return signFido2Key(key, dataToSign)
+                        if (key.algorithmName.startsWith("sk-")) return signFido2Key(key, dataToSign, loginPrompt)
                         pivKey?.takeIf { key in it.offers }?.let {
                             return requestPivSignature(it, currentHost, currentHost.username, dataToSign, key.algorithmName)
                         }
@@ -742,16 +743,23 @@ open class SSH : AbsTransport {
         return AuthPublicKey(algorithm, pubkey.publicKey)
     }
 
-    private suspend fun signFido2Key(key: AuthPublicKey, data: ByteArray): ByteArray? {
+    // PIN entry and USB discovery finish before the actual key touch or NFC tap.
+    private val _fido2Peer = MutableStateFlow<String?>(null)
+    internal val fido2Peer = _fido2Peer.asStateFlow()
+
+    private suspend fun signFido2Key(key: AuthPublicKey, data: ByteArray, loginPrompt: String): ByteArray? {
         val pubkey = manager?.pubkeyRepository?.getAll()?.firstOrNull {
             it.isFido2 && it.publicKey.contentEquals(key.publicKeyBlob)
         } ?: return null
         return withContext((manager ?: return null).dispatchers.io) {
+            _fido2Peer.value = loginPrompt
             try {
                 handleFido2Key(pubkey)?.sign(data, key.algorithmName)
             } catch (e: IOException) {
                 bridge?.authenticationFailure = e.message
                 throw e
+            } finally {
+                _fido2Peer.value = null
             }
         }
     }
@@ -863,7 +871,7 @@ open class SSH : AbsTransport {
 
             bridge?.outputLine(manager?.res?.getString(R.string.terminal_auth_biometric, pubkey.nickname))
 
-            val biometricSuccess = bridge?.requestBiometricAuth(pubkey.nickname, keystoreAlias) ?: false
+            val biometricSuccess = bridge?.requestBiometricAuth(pubkey.nickname, keystoreAlias, loginPrompt) ?: false
             if (!biometricSuccess) {
                 val message = String.format("Biometric authentication failed for key '%s'.", pubkey.nickname)
                 Timber.e(message)
@@ -1169,7 +1177,7 @@ open class SSH : AbsTransport {
                         }
 
                         override suspend fun onSignatureRequest(key: AuthPublicKey, dataToSign: ByteArray): ByteArray? {
-                            if (key.algorithmName.startsWith("sk-")) return signFido2Key(key, dataToSign)
+                            if (key.algorithmName.startsWith("sk-")) return signFido2Key(key, dataToSign, loginPrompt)
                             pivKey?.takeIf { key in it.offers }?.let {
                                 return requestPivSignature(it, jumpHost, username, dataToSign, key.algorithmName)
                             }

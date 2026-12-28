@@ -32,8 +32,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
@@ -102,12 +104,17 @@ internal fun AppsSurface(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
+internal fun LoginPromptBackground() {
+    // Inline SSH prompts have a translucent dark background intended for the terminal.
+    Box(Modifier.fillMaxSize().background(Color(0xFF101820)))
+}
+
+@Composable
 internal fun SessionLoading(destination: String, onBack: () -> Unit, onTerminal: (() -> Unit)? = null, showProgress: Boolean = true) {
     AppsSurface {
         SessionHeader(destination, onBack, onTerminal)
         if (!showProgress) {
-            // Inline SSH prompts have a translucent dark background intended for the terminal.
-            Box(Modifier.fillMaxSize().background(Color(0xFF101820)))
+            LoginPromptBackground()
             return@AppsSurface
         }
         Column(
@@ -136,11 +143,13 @@ internal fun SessionHeader(destination: String, onBack: () -> Unit, onTerminal: 
         if (onTerminal != null) {
             Spacer(Modifier.size(8.dp).background(appGreen(), CircleShape))
         }
+        // A login address must remain readable without pushing the prompt off a short screen.
+        val address = if (onTerminal == null) Modifier.heightIn(max = 88.dp).verticalScroll(rememberScrollState()) else Modifier
         Text(
             destination,
-            Modifier.weight(1f).padding(horizontal = 8.dp),
+            Modifier.weight(1f).padding(horizontal = 8.dp).then(address),
             style = MaterialTheme.typography.labelLarge,
-            maxLines = 2,
+            maxLines = if (onTerminal == null) Int.MAX_VALUE else 2,
             overflow = TextOverflow.Ellipsis,
         )
         if (onTerminal != null) {

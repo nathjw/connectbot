@@ -19,15 +19,20 @@ package org.connectbot.transport
 
 import android.content.res.Resources
 import com.yubico.yubikit.piv.Slot
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.assertj.core.api.Assertions.assertThat
 import org.connectbot.R
 import org.connectbot.data.EntityIds
 import org.connectbot.data.PubkeyRepository
 import org.connectbot.data.entity.Host
+import org.connectbot.data.entity.KeyStorageType
 import org.connectbot.data.entity.Pubkey
 import org.connectbot.service.PromptManager
 import org.connectbot.service.PromptRequest
@@ -122,7 +127,7 @@ class SSHAuthenticationTest {
             id = UUID(0, 42),
             nickname = "YubiKey",
             type = "EC",
-            storageType = org.connectbot.data.entity.KeyStorageType.PIV,
+            storageType = KeyStorageType.PIV,
             pivSlot = 0x9A,
             publicKey = pair.public.encoded,
             privateKey = null,
@@ -170,7 +175,7 @@ class SSHAuthenticationTest {
             id = UUID(0, 42),
             nickname = "YubiKey RSA",
             type = "RSA",
-            storageType = org.connectbot.data.entity.KeyStorageType.PIV,
+            storageType = KeyStorageType.PIV,
             pivSlot = 0x9A,
             publicKey = pair.public.encoded,
             privateKey = null,
@@ -246,6 +251,38 @@ class SSHAuthenticationTest {
         verifySignature()
         verify(prompts).requestStringPrompt("alice@target.example", null, true)
         verify(prompts).requestStringPrompt("alice@jump.example", null, true)
+    }
+
+    @Test
+    fun uncachedKeystoreKey_identifiesEachPeerBeforeBiometricUnlock() = runBlocking {
+        val pubkey = uncachedPubkey().copy(
+            storageType = KeyStorageType.ANDROID_KEYSTORE,
+            privateKey = null,
+            keystoreAlias = "device-alias",
+            confirmation = false,
+        )
+        `when`(repository.getByIdBlocking(pubkey.id)).thenReturn(pubkey)
+        val prompts = PromptManager()
+        `when`(bridge.promptManager).thenReturn(prompts)
+        val transport = ssh(pubkey.id)
+        val jump = Host(username = "alice", hostname = "gateway.example", port = 2222, nickname = "target", pubkeyId = pubkey.id)
+
+        suspend fun declineUnlock(peer: String, login: suspend () -> Unit) {
+            val pending = async(Dispatchers.IO) { login() }
+            try {
+                val prompt = withTimeout(5000) { prompts.promptState.filterIsInstance<PromptRequest.BiometricPrompt>().first() }
+                assertThat(prompt.keyNickname).isEqualTo(pubkey.nickname)
+                assertThat(prompt.keystoreAlias).isEqualTo(pubkey.keystoreAlias)
+                assertThat(prompt.loginPrompt).isEqualTo(peer)
+            } finally {
+                prompts.respond(PromptResponse.BiometricResponse(false))
+            }
+            pending.await()
+            assertOffered()
+        }
+
+        declineUnlock("alice@gateway.example:2222") { transport.authenticateJumpHost(client, jump) }
+        declineUnlock("alice@target.example") { transport.authenticate() }
     }
 
     @Test

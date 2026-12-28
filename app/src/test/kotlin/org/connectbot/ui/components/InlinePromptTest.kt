@@ -19,6 +19,7 @@ package org.connectbot.ui.components
 
 import android.content.ClipboardManager
 import androidx.activity.ComponentActivity
+import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
@@ -42,6 +43,17 @@ import org.robolectric.RobolectricTestRunner
 class InlinePromptTest {
     @get:Rule
     val rule = createAndroidComposeRule<ComponentActivity>()
+
+    @Test
+    fun biometricDialogNamesTheRequestingPeerAndKey() {
+        val peer = "Jump host · alice@gateway.example:2222"
+        val prompt = PromptRequest.BiometricPrompt("Work key", "device-alias", peer)
+        lateinit var info: BiometricPrompt.PromptInfo
+        rule.setContent { info = rememberBiometricPromptInfo(prompt) }
+
+        assertEquals(peer, info.subtitle)
+        assertEquals(rule.activity.getString(R.string.pubkey_biometric_prompt_subtitle, prompt.keyNickname), info.description)
+    }
 
     @Test
     fun copiesTheSelectedHostKeyFingerprint() {

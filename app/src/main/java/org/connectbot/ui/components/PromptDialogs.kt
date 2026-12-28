@@ -47,11 +47,8 @@ fun BiometricPromptHandler(
     val activity = remember(context) { context.findFragmentActivity() }
     val currentOnResponse by rememberUpdatedState(onResponse)
 
-    val title = stringResource(R.string.pubkey_biometric_prompt_title)
-    val subtitle = stringResource(R.string.pubkey_biometric_prompt_subtitle, prompt.keyNickname)
-    val negativeButtonText = stringResource(R.string.delete_neg)
-
-    LaunchedEffect(prompt, title, subtitle, negativeButtonText) {
+    val promptInfo = rememberBiometricPromptInfo(prompt)
+    LaunchedEffect(activity, promptInfo) {
         if (activity == null) {
             Timber.e("Cannot show BiometricPrompt: FragmentActivity not found")
             currentOnResponse(PromptResponse.BiometricResponse(false))
@@ -79,13 +76,22 @@ fun BiometricPromptHandler(
 
         val biometricPrompt = BiometricPrompt(activity, executor, callback)
 
-        val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle(title)
-            .setSubtitle(subtitle)
-            .setNegativeButtonText(negativeButtonText)
-            .build()
-
         biometricPrompt.authenticate(promptInfo)
+    }
+}
+
+@Composable
+internal fun rememberBiometricPromptInfo(prompt: PromptRequest.BiometricPrompt): BiometricPrompt.PromptInfo {
+    val title = stringResource(R.string.pubkey_biometric_prompt_title)
+    val description = stringResource(R.string.pubkey_biometric_prompt_subtitle, prompt.keyNickname)
+    val cancel = stringResource(R.string.delete_neg)
+    return remember(prompt, title, description, cancel) {
+        BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(prompt.loginPrompt)
+            .setDescription(description)
+            .setNegativeButtonText(cancel)
+            .build()
     }
 }
 

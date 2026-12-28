@@ -81,15 +81,17 @@ fun TerminalBridge.requestStringPrompt(
  *
  * @param keyNickname The nickname of the key for display
  * @param keystoreAlias The alias of the key in Android Keystore
+ * @param loginPrompt The SSH peer requesting the unlock, including any jump host account
  * @return true if biometric authentication succeeded, false otherwise
  */
 fun TerminalBridge.requestBiometricAuth(
     keyNickname: String,
     keystoreAlias: String,
+    loginPrompt: String,
 ): Boolean {
     return try {
         runBlocking {
-            promptManager.requestBiometricAuth(keyNickname, keystoreAlias)
+            promptManager.requestBiometricAuth(keyNickname, keystoreAlias, loginPrompt)
         }
     } catch (e: CancellationException) {
         // Prompt was cancelled due to connection loss - throw IOException to propagate error

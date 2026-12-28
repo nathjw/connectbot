@@ -72,16 +72,18 @@ class SSHFido2AuthenticationTest {
         )
     }
 
-    private fun promptManager() = mock(
+    private fun promptManager(onPrompt: () -> Unit = {}) = mock(
         PromptManager::class.java,
         Answer { call ->
             when (call.method.name) {
                 "requestFido2Connect" -> {
+                    onPrompt()
                     promptOrder.add("connect")
                     allowConnection
                 }
 
                 "requestFido2Pin" -> {
+                    onPrompt()
                     promptOrder.add("pin")
                     pin
                 }
@@ -96,6 +98,8 @@ class SSHFido2AuthenticationTest {
         val dispatcher = UnconfinedTestDispatcher(testScheduler)
         val dispatchers = CoroutineDispatchers(dispatcher, dispatcher, dispatcher)
         val repository = mock(PubkeyRepository::class.java)
+        lateinit var ssh: SSH
+        lateinit var expectedPeer: String
         var invalidPin = false
         var signingOwner: Any? = null
         val hardware = mock(
@@ -104,6 +108,7 @@ class SSHFido2AuthenticationTest {
                 when (call.method.name) {
                     "signSshChallenge" -> {
                         signingOwner = call.getArgument(5)
+                        assertEquals(expectedPeer, ssh.fido2Peer.value)
                         if (invalidPin) Fido2Result.PinInvalid(2) else Fido2Result.Success(Fido2SignatureResult(ByteArray(37), signature, 0))
                     }
 
@@ -114,7 +119,7 @@ class SSHFido2AuthenticationTest {
         val manager = mock(TerminalManager::class.java)
         `when`(manager.pubkeyRepository).thenReturn(repository)
         `when`(manager.dispatchers).thenReturn(dispatchers)
-        val prompts = promptManager()
+        val prompts = promptManager { assertEquals(expectedPeer, ssh.fido2Peer.value) }
         val bridge = mock(
             TerminalBridge::class.java,
             Answer { call ->
@@ -133,7 +138,8 @@ class SSHFido2AuthenticationTest {
                 `when`(repository.getAll()).thenReturn(listOf(stored))
                 val expected = if (type == "SK-ECDSA") org.connectbot.sshlib.sk.SkAlgorithm.ECDSA_P256.sshName else org.connectbot.sshlib.sk.SkAlgorithm.ED25519.sshName
                 for (id in listOf(stored.id, HostConstants.PUBKEYID_ANY)) {
-                    val host = Host(username = "user", pubkeyId = id)
+                    val host = Host(username = "user", nickname = "Work", hostname = "target.example", pubkeyId = id)
+                    val jump = Host(username = "operator", nickname = "Work", hostname = "gateway.example", port = 2222, pubkeyId = id)
                     val client = mock(SshClient::class.java)
                     val fallback = mock(AuthHandler::class.java)
                     `when`(client.authenticate(anyString(), any(AuthHandler::class.java) ?: fallback)).thenAnswer {
@@ -144,11 +150,13 @@ class SSHFido2AuthenticationTest {
                         assertNotNull(runBlocking { handler.onSignatureRequest(offered.single(), byteArrayOf(9)) })
                         org.junit.Assert.assertSame(bridge, signingOwner)
                         assertEquals(if (transport == Fido2Transport.USB) listOf("pin", "connect") else listOf("pin"), promptOrder)
+                        assertNull(ssh.fido2Peer.value)
                         invalidPin = true
                         try {
                             val error = assertThrows(java.io.IOException::class.java) {
                                 runBlocking { handler.onSignatureRequest(offered.single(), byteArrayOf(9)) }
                             }
+                            assertNull(ssh.fido2Peer.value)
                             assertEquals("FIDO2 PIN is invalid. 2 attempts remaining.", error.message)
                             verify(bridge, atLeastOnce()).authenticationFailure = error.message
                         } finally {
@@ -156,10 +164,12 @@ class SSHFido2AuthenticationTest {
                         }
                         AuthResult.Success
                     }
-                    val ssh = SSH(host, bridge, manager)
+                    ssh = SSH(host, bridge, manager)
                     SSH::class.java.getDeclaredField("client").apply { isAccessible = true }.set(ssh, client)
+                    expectedPeer = "operator@gateway.example:2222"
+                    assertEquals(true, ssh.authenticateJumpHost(client, jump))
+                    expectedPeer = "user@target.example"
                     assertEquals(AuthResult.Success, ssh.authenticate())
-                    assertEquals(true, ssh.authenticateJumpHost(client, host))
                 }
             }
         }
@@ -209,6 +219,7 @@ class SSHFido2AuthenticationTest {
             val ssh = SSH(Host(username = "user", pubkeyId = current.id), bridge, manager)
             SSH::class.java.getDeclaredField("client").apply { isAccessible = true }.set(ssh, client)
             assertEquals(AuthResult.Success, ssh.authenticate())
+            assertNull(ssh.fido2Peer.value)
         }
     }
 }

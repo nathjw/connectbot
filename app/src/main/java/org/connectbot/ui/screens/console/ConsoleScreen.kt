@@ -179,6 +179,7 @@ import org.connectbot.terminal.Terminal
 import org.connectbot.terminal.TerminalAccessibilityOptions
 import org.connectbot.terminal.TerminalDimensions
 import org.connectbot.transport.CustomAppsResult
+import org.connectbot.transport.SSH
 import org.connectbot.ui.LoadingScreen
 import org.connectbot.ui.LocalTerminalManager
 import org.connectbot.ui.components.AuthBannerDialog
@@ -663,6 +664,12 @@ private fun BoxScope.ConsoleAuthenticationOverlay(
             onCancel = { bridge.fido2Manager.cancelNfcSigning(request) },
             modifier = Modifier.align(Alignment.BottomCenter),
         )
+    } else if (request?.owner === bridge && promptState == null) {
+        Text(
+            stringResource(R.string.fido2_usb_touch),
+            modifier = Modifier.align(Alignment.Center).padding(16.dp),
+            color = MaterialTheme.colorScheme.terminal.overlayText,
+        )
     }
 
     InlinePrompt(
@@ -893,7 +900,10 @@ fun ConsoleScreen(
         }
     }
     val hasApps = key(customApps) { customApps?.result?.collectAsState()?.value is CustomAppsResult.Visible }
-    val connectingSsh = currentBridge?.isConnecting == true && currentBridge.host.protocol == "ssh" && currentBridge.host.wantSession
+    val ssh = currentBridge?.transport as? SSH
+    val fido2Peer = key(ssh) { ssh?.fido2Peer?.collectAsState()?.value }
+    val connectingSsh = currentBridge?.isConnecting == true &&
+        (fido2Peer != null || (currentBridge.host.protocol == "ssh" && currentBridge.host.wantSession))
     val showTerminal = !connectingSsh && page == ConsolePage.Terminal
     fun openCustomApps() {
         val session = customApps ?: return
@@ -1363,8 +1373,12 @@ fun ConsoleScreen(
                 }
 
                 !showTerminal && currentBridge != null -> {
+                    // Keep the signing address outside the overlay, even with the keyboard open.
+                    if (fido2Peer != null) SessionHeader(fido2Peer, navigateBack, onTerminal = null)
                     Box(Modifier.fillMaxSize()) {
-                        if (connectingSsh || customApps == null) {
+                        if (fido2Peer != null) {
+                            LoginPromptBackground()
+                        } else if (connectingSsh || customApps == null) {
                             SessionLoading(
                                 currentBridge.host.nickname.ifBlank { currentBridge.host.hostname },
                                 onBack = navigateBack,
