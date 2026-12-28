@@ -107,7 +107,7 @@ internal class AuthBannerQueue {
         urls: List<String>,
         languageTag: String?,
     ) {
-        if (urls.isEmpty()) return
+        if (message.isBlank()) return
 
         val banner = AuthBanner(
             id = authBannerIds.incrementAndGet(),
@@ -1202,12 +1202,16 @@ class TerminalBridge {
     }
 
     private fun dispatchDisconnect(reason: DisconnectReason, expectedGraceJob: Job?) {
+        val unreadAtExit: Boolean
         synchronized(this) {
             // A cancelled timer may already be waiting for this lock when a new one starts.
             if (expectedGraceJob != null && networkGracePeriodJob !== expectedGraceJob) return
             if (disconnected && reason != DisconnectReason.USER_REQUESTED) return
 
             endNetworkGracePeriod(expectedGraceJob)
+            // Clearing the apps session can show the terminal and mark output seen
+            // before the disconnect policy runs. Preserve unread output at exit too.
+            unreadAtExit = reason == DisconnectReason.SESSION_EXIT && sessionAttention.snapshot().unreadOutput
             clearCustomApps()
             disconnected = true
             connecting = false
@@ -1237,7 +1241,7 @@ class TerminalBridge {
                 reason,
                 host.quickDisconnect,
                 host.stayConnected,
-                sessionAttention.snapshot().unreadOutput,
+                hasUnreadOutput = unreadAtExit || sessionAttention.snapshot().unreadOutput,
             )
         ) {
             is DisconnectAction.CloseImmediately -> {

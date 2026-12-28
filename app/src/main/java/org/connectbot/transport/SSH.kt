@@ -284,10 +284,7 @@ open class SSH : AbsTransport {
         bridge?.outputLine(header)
         bridge?.outputLine(trimmedBanner)
 
-        val urls = UrlUtils.extractUrls(trimmedBanner)
-        if (urls.isNotEmpty()) {
-            bridge?.enqueueAuthBanner(sourceName, trimmedBanner, urls, languageTag)
-        }
+        bridge?.enqueueAuthBanner(sourceName, trimmedBanner, UrlUtils.extractUrls(trimmedBanner), languageTag)
     }
 
     private fun Host.authBannerSourceName(): String {
@@ -394,20 +391,18 @@ open class SSH : AbsTransport {
                 val fingerprintMessage = res?.getString(R.string.host_fingerprint, algorithmName, fingerprint)
                 val warningMessage = listOfNotNull(header, hostname, warning, fingerprintMessage).joinToString("\n")
                 Timber.w("%s", warningMessage)
-                val instructions = if (hasAcceptedHostKey) {
-                    warningMessage
-                } else {
+                if (!hasAcceptedHostKey) {
                     val border = "@".repeat(header.length)
                     bridge?.outputLine(border)
                     bridge?.outputLine(header)
                     bridge?.outputLine(border)
                     bridge?.outputLine(warning)
                     bridge?.outputLine(fingerprintMessage)
-                    null
                 }
 
+                // Login and rekey can both prompt while the terminal is hidden.
                 val result = bridge?.requestBooleanPrompt(
-                    instructions,
+                    warningMessage,
                     res?.getString(R.string.prompt_continue_connecting) ?: "",
                 )
                 if (result != null && result) {

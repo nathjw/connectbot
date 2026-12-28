@@ -56,6 +56,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -94,6 +95,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -162,6 +164,7 @@ import org.connectbot.data.keyboard.VolumeButton
 import org.connectbot.data.keyboard.VolumeKeyAction
 import org.connectbot.data.keyboard.volumeKeyAction
 import org.connectbot.service.AuthBanner
+import org.connectbot.service.CustomAppsSession
 import org.connectbot.service.DisconnectReason
 import org.connectbot.service.KeyboardActions
 import org.connectbot.service.PromptRequest
@@ -734,6 +737,18 @@ private fun BoxScope.ConsoleAuthenticationOverlay(
 
 private enum class ConsolePage { Discovering, Apps, AppsFromTerminal, Terminal }
 
+private data class ConsoleSessionState(
+    val apps: CustomAppsSession?,
+    val page: MutableState<ConsolePage>,
+    val list: LazyListState,
+)
+
+@Composable
+private fun rememberConsoleSession(apps: CustomAppsSession?) = key(apps?.id) {
+    val page = rememberSaveable { mutableStateOf(if (apps == null) ConsolePage.Terminal else ConsolePage.Discovering) }
+    ConsoleSessionState(apps, page, rememberLazyListState())
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ConsoleScreen(
@@ -860,21 +875,23 @@ fun ConsoleScreen(
         .getOrNull(uiState.currentBridgeIndex)
     currentBridge?.takeIf { it.transport?.supportsZmodem == true }?.let { key(it) { ZmodemTransferDialog(it) } }
     val currentBridgeId = currentBridge?.host?.id
-    val customApps = key(currentBridge) {
-        currentBridge?.let { viewModel.customApps(it)?.collectAsState()?.value }
+    // Keep navigation in composition for each live bridge, including while another
+    // is selected. Replacing its SSH session drops both the page and scroll position.
+    val sessions = uiState.bridges.mapIndexed { index, bridge ->
+        key(bridge) {
+            val apps = if (index == uiState.currentBridgeIndex) viewModel.customApps(bridge) else bridge.customApps
+            rememberConsoleSession(apps?.collectAsState()?.value)
+        }
     }
-    // Navigation belongs to this live SSH connection. A reconnect (even to the
-    // same saved host) must make a fresh decision. Refresh never changes pages.
-    var page by key(customApps?.id) {
-        rememberSaveable { mutableStateOf(if (customApps == null) ConsolePage.Terminal else ConsolePage.Discovering) }
-    }
+    val (customApps, pageState, appsList) = sessions.getOrNull(uiState.currentBridgeIndex) ?: rememberConsoleSession(null)
+    var page by pageState
+    // Only the selected bridge may start discovery or perform an app action.
     LaunchedEffect(customApps, page) {
         if (customApps != null && page == ConsolePage.Discovering) {
             val compatible = customApps.discover()
             if (page == ConsolePage.Discovering) page = if (compatible) ConsolePage.Apps else ConsolePage.Terminal
         }
     }
-    val appsList = key(customApps?.id) { rememberLazyListState() }
     val hasApps = key(customApps) { customApps?.result?.collectAsState()?.value is CustomAppsResult.Visible }
     val connectingSsh = currentBridge?.isConnecting == true && currentBridge.host.protocol == "ssh" && currentBridge.host.wantSession
     val showTerminal = !connectingSsh && page == ConsolePage.Terminal
@@ -910,10 +927,12 @@ fun ConsoleScreen(
         ?: remember { mutableStateOf(org.connectbot.service.automation.AutomationState()) }
 
     val consoleOwner = remember(terminalManager, currentBridge) { Any() }
-    LifecycleResumeEffect(terminalManager, currentBridge) {
-        terminalManager?.setVisibleConsole(consoleOwner, currentBridge)
-        onPauseOrDispose {
-            terminalManager?.clearVisibleConsole(consoleOwner)
+    if (showTerminal && !uiState.isLoading && currentBridge != null) {
+        LifecycleResumeEffect(terminalManager, currentBridge) {
+            terminalManager?.setVisibleConsole(consoleOwner, currentBridge)
+            onPauseOrDispose {
+                terminalManager?.clearVisibleConsole(consoleOwner)
+            }
         }
     }
 

@@ -80,6 +80,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import dagger.hilt.android.testing.HiltAndroidRule
 import dagger.hilt.android.testing.HiltAndroidTest
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -87,10 +89,12 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import org.connectbot.data.EntityIds
+import org.connectbot.data.HostRepository
 import org.connectbot.data.SyncCustomApp
 import org.connectbot.data.SyncCustomApps
 import org.connectbot.data.SyncCustomAppsReader
 import org.connectbot.data.entity.Host
+import org.connectbot.data.entity.KnownHost
 import org.connectbot.data.keyboard.KeyboardItem
 import org.connectbot.data.keyboard.KeyboardLayout
 import org.connectbot.data.keyboard.KeyboardRepository
@@ -99,16 +103,22 @@ import org.connectbot.data.keyboard.VolumeKeyAction
 import org.connectbot.data.migration.migrateVolumeKeys
 import org.connectbot.di.CoroutineDispatchers
 import org.connectbot.fido2.Fido2Manager
+import org.connectbot.service.AuthBannerQueue
 import org.connectbot.service.CustomAppsSession
+import org.connectbot.service.DisconnectAction
+import org.connectbot.service.DisconnectPolicy
 import org.connectbot.service.DisconnectReason
 import org.connectbot.service.ModifierLevel
 import org.connectbot.service.ModifierState
 import org.connectbot.service.PromptManager
 import org.connectbot.service.PromptRequest
+import org.connectbot.service.SessionAttention
 import org.connectbot.service.TerminalBridge
 import org.connectbot.service.TerminalEmulatorKeyDispatcher
 import org.connectbot.service.TerminalKeyListener
 import org.connectbot.service.TerminalManager
+import org.connectbot.sshlib.KeyFingerprint
+import org.connectbot.sshlib.PublicKey
 import org.connectbot.terminal.DelKeyMode
 import org.connectbot.terminal.ProgressState
 import org.connectbot.terminal.TerminalDimensions
@@ -121,6 +131,7 @@ import org.connectbot.transport.Claim
 import org.connectbot.transport.CustomAppsResult
 import org.connectbot.transport.CustomAppsSource
 import org.connectbot.transport.ManagedApps
+import org.connectbot.transport.SSH
 import org.connectbot.transport.StartResult
 import org.connectbot.ui.LocalTerminalManager
 import org.connectbot.ui.navigation.navigateToConsole
@@ -144,7 +155,10 @@ import org.junit.Ignore
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
+import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
@@ -244,39 +258,170 @@ class ConsoleScreenTest {
         }
     }
 
+    private fun consoleBridge(host: Host, prompts: PromptManager = PromptManager(), connecting: Boolean = false): TerminalBridge {
+        val emulator = TerminalEmulatorFactory.create()
+        val keyHandler = TerminalKeyListener(TerminalEmulatorKeyDispatcher(emulator))
+        val bridge = mockTerminalBridge()
+        `when`(bridge.host).thenReturn(host)
+        `when`(bridge.isSessionOpen).thenReturn(!connecting)
+        `when`(bridge.isConnecting).thenReturn(connecting)
+        `when`(bridge.sessionAttention).thenReturn(SessionAttention())
+        `when`(bridge.terminalEmulator).thenReturn(emulator)
+        `when`(bridge.fontSizeFlow).thenReturn(MutableStateFlow(14f))
+        `when`(bridge.fontWeightFlow).thenReturn(MutableStateFlow(TerminalFontWeight.NORMAL))
+        `when`(bridge.activeProfile).thenReturn(MutableStateFlow(host.profileId?.let { TerminalBridge.ActiveProfile(it, it) }))
+        `when`(bridge.delKeyModeFlow).thenReturn(MutableStateFlow(DelKeyMode.Delete))
+        `when`(bridge.transportMessages).thenReturn(MutableSharedFlow())
+        `when`(bridge.keyboardErrors).thenReturn(MutableSharedFlow())
+        `when`(bridge.promptManager).thenReturn(prompts)
+        `when`(bridge.keyHandler).thenReturn(keyHandler)
+        return bridge
+    }
+
+    private fun showBridges(
+        vararg bridges: TerminalBridge,
+        manager: TerminalManager? = null,
+        configure: (ConsoleViewModel) -> Unit = {},
+    ) {
+        val state = MutableStateFlow(ConsoleUiState(bridges = bridges.toList(), isLoading = false))
+        val viewModel = mock(ConsoleViewModel::class.java)
+        `when`(viewModel.uiState).thenReturn(state)
+        `when`(viewModel.networkStatusMessages).thenReturn(MutableSharedFlow())
+        for (index in bridges.indices) {
+            doAnswer { state.value = state.value.copy(currentBridgeIndex = index) }.`when`(viewModel).selectBridge(index)
+        }
+        configure(viewModel)
+        setContent(mockTerminalManager = manager, mockConsoleViewModel = viewModel)
+        navigateToConsoleScreen(bridges.first().host.id)
+        composeTestRule.waitForIdle()
+    }
+
     private fun openShortcutConsole(
         profileId: UUID? = null,
         prompts: PromptManager = PromptManager(),
         apps: CustomAppsSession? = null,
         sessions: MutableStateFlow<CustomAppsSession?> = MutableStateFlow(apps),
     ): TerminalBridge {
-        val emulator = TerminalEmulatorFactory.create()
-        val keyHandler = TerminalKeyListener(TerminalEmulatorKeyDispatcher(emulator))
-        val bridge = mockTerminalBridge()
         val host = Host(id = UUID(0, 1), nickname = if (apps == null) "Volume bindings" else "spark-01", profileId = profileId)
-        `when`(bridge.host).thenReturn(host)
-        `when`(bridge.isSessionOpen).thenReturn(true)
-        `when`(bridge.terminalEmulator).thenReturn(emulator)
-        `when`(bridge.fontSizeFlow).thenReturn(MutableStateFlow(14f))
-        `when`(bridge.fontWeightFlow).thenReturn(MutableStateFlow(TerminalFontWeight.NORMAL))
-        `when`(bridge.activeProfile).thenReturn(MutableStateFlow(profileId?.let { TerminalBridge.ActiveProfile(it, it) }))
-        `when`(bridge.delKeyModeFlow).thenReturn(MutableStateFlow(DelKeyMode.Delete))
-        `when`(bridge.transportMessages).thenReturn(MutableSharedFlow())
-        `when`(bridge.keyboardErrors).thenReturn(MutableSharedFlow())
-        `when`(bridge.promptManager).thenReturn(prompts)
-        `when`(bridge.keyHandler).thenReturn(keyHandler)
-        val viewModel = mock(ConsoleViewModel::class.java)
-        `when`(viewModel.uiState).thenReturn(MutableStateFlow(ConsoleUiState(bridges = listOf(bridge), isLoading = false)))
-        `when`(viewModel.networkStatusMessages).thenReturn(MutableSharedFlow())
-        if (sessions.value != null) {
-            `when`(viewModel.customApps(bridge)).thenReturn(sessions)
-            `when`(bridge.canFowardPorts()).thenReturn(true)
+        val bridge = consoleBridge(host, prompts)
+        showBridges(bridge) { viewModel ->
+            if (sessions.value != null) {
+                `when`(viewModel.customApps(bridge)).thenReturn(sessions)
+                `when`(bridge.canFowardPorts()).thenReturn(true)
+            }
         }
-        setContent(mockConsoleViewModel = viewModel)
-        navigateToConsoleScreen(host.id)
-        composeTestRule.waitForIdle()
         if (sessions.value == null) composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
         return bridge
+    }
+
+    @Test
+    @Config(qualifiers = "w390dp-h844dp-xhdpi")
+    fun loginShowsChangedKeyWarningAndActualHostBeforeApproval() = runBlocking {
+        val host = Host(nickname = "Work", hostname = "spark.example.org")
+        val prompts = PromptManager()
+        val bridge = consoleBridge(host, prompts, connecting = true)
+        val manager = mock(TerminalManager::class.java)
+        val repository = mock(HostRepository::class.java)
+        val key = PublicKey("ssh-ed25519", byteArrayOf(1, 2, 3, 4))
+        val known = KnownHost(hostId = host.id, hostname = host.hostname, port = host.port, hostKeyAlgo = key.type, hostKey = byteArrayOf(9))
+        `when`(manager.res).thenReturn(composeTestRule.activity.resources)
+        `when`(manager.hostRepository).thenReturn(repository)
+        `when`(repository.getKnownHostsForHostBlocking(host.id)).thenReturn(listOf(known))
+        showBridges(bridge)
+        val verifier = SSH(host, bridge, manager).ConnectBotHostKeyVerifier()
+        val verification = async(Dispatchers.IO) { verifier.verify(key) }
+        try {
+            composeTestRule.waitUntil(5000) { prompts.promptState.value != null }
+            composeTestRule.onNodeWithTag("terminal").assertDoesNotExist()
+            composeTestRule.onNodeWithText("IDENTIFICATION HAS CHANGED", substring = true).assertIsDisplayed()
+            composeTestRule.onNodeWithText(host.hostname, substring = true).assertIsDisplayed()
+            composeTestRule.onNodeWithText(KeyFingerprint.sha256(key.encoded), substring = true).assertIsDisplayed()
+            verify(repository, never()).saveKnownHostBlocking(host, host.hostname, host.port, key.type, key.encoded)
+            composeTestRule.onNodeWithText("Yes").performClick()
+            assertTrue(verification.await())
+        } finally {
+            prompts.cancelPrompt()
+        }
+        verify(repository).saveKnownHostBlocking(host, host.hostname, host.port, key.type, key.encoded)
+    }
+
+    @Test
+    fun loginShowsPlainBannerWithSourceWhileWaitingForAuthentication() {
+        val bridge = consoleBridge(Host(nickname = "Destination"), connecting = true)
+        val queue = AuthBannerQueue()
+        `when`(bridge.authBanners).thenReturn(queue.authBanners)
+        showBridges(bridge)
+        val message = "Approve sign-in on your other device."
+        queue.enqueue("Jump host", message, emptyList(), "en")
+        composeTestRule.onNodeWithTag("terminal").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Authentication message from Jump host").assertIsDisplayed()
+        composeTestRule.onNodeWithText(message).assertIsDisplayed()
+        queue.dismissFrom("Jump host")
+        composeTestRule.onNodeWithText(message).assertDoesNotExist()
+    }
+
+    @Test
+    fun customAppsOutputDuringDiscoverySurvivesSessionExit() {
+        val io = StandardTestDispatcher()
+        val host = Host(hostname = "spark")
+        val bridge = consoleBridge(host)
+        val pending = CompletableDeferred<CustomAppsResult>()
+        val apps = CustomAppsSession(composeTestRule.activity, CustomAppsSource(host) { pending.await() }, TestScope(io), CoroutineDispatchers(io, io, io))
+        val sessions = MutableStateFlow<CustomAppsSession?>(apps)
+        showBridges(bridge, manager = TerminalManager()) { viewModel ->
+            `when`(viewModel.customApps(bridge)).thenReturn(sessions)
+        }
+        io.scheduler.runCurrent()
+        composeTestRule.onNodeWithText("Looking for apps…").assertIsDisplayed()
+        io.scheduler.runCurrent()
+        val attention = bridge.sessionAttention
+        attention.onOutput()
+        attention.onEnded(DisconnectReason.SESSION_EXIT)
+        assertEquals(
+            DisconnectAction.ShowReconnectOverlay,
+            DisconnectPolicy.decide(DisconnectReason.SESSION_EXIT, host.quickDisconnect, host.stayConnected, attention.snapshot().unreadOutput),
+        )
+        `when`(bridge.isDisconnected).thenReturn(true)
+        `when`(bridge.disconnectReason).thenReturn(DisconnectReason.SESSION_EXIT)
+        apps.close()
+        sessions.value = null
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Reconnect").assertIsDisplayed()
+        assertFalse(attention.snapshot().unreadOutput)
+    }
+
+    @Test
+    @Config(qualifiers = "w390dp-h844dp-xhdpi-qwerty")
+    fun customAppsRememberTerminalAndScrollAcrossSessionPickerSwitches() {
+        val io = StandardTestDispatcher()
+        val first = consoleBridge(Host(nickname = "A", hostname = "spark"))
+        val second = consoleBridge(Host(nickname = "B", hostname = "other"))
+        val entries = List(30) { SyncCustomApp("$it", "App $it", 8000 + it, true, true, false, "/") }
+        val source = CustomAppsSource(first.host) { CustomAppsResult.Visible(entries) }
+        val apps = CustomAppsSession(composeTestRule.activity, source, TestScope(io), CoroutineDispatchers(io, io, io))
+        io.scheduler.runCurrent()
+        val sessions = MutableStateFlow<CustomAppsSession?>(apps)
+        `when`(first.customApps).thenReturn(sessions)
+        `when`(second.customApps).thenReturn(MutableStateFlow(null))
+        showBridges(first, second, manager = TerminalManager()) { viewModel ->
+            `when`(viewModel.customApps(first)).thenReturn(sessions)
+        }
+        io.scheduler.runCurrent()
+        composeTestRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("App 25"))
+        composeTestRule.onNodeWithText("Terminal").performClick()
+        composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        first.sessionAttention.onOutput()
+        assertFalse(first.sessionAttention.snapshot().unreadOutput)
+        for (nickname in listOf("B", "A")) {
+            composeTestRule.onNodeWithContentDescription("Switch session").performClick()
+            composeTestRule.onNodeWithText(nickname).performClick()
+            composeTestRule.onNodeWithTag("terminal").assertIsDisplayed()
+        }
+        composeTestRule.onNodeWithContentDescription("Custom Apps").performClick()
+        composeTestRule.onNodeWithText("App 25").assertIsDisplayed()
+        first.sessionAttention.onOutput()
+        assertTrue(first.sessionAttention.snapshot().unreadOutput)
+        apps.close()
     }
 
     private fun captureApps(name: String) {
